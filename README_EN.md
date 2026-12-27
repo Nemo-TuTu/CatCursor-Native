@@ -33,6 +33,7 @@ Inspired by [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor
      - **Cat Size (submenu)**: **Small / Medium / Large**.
      - **Cursor Style (submenu)**: `Catnip Wand (Flex)` (elastic green wand, default) / `Catnip Wand (Static)` (low-overhead wand) / `Red Laser Dot` / `Native Windows Cursor` (keeps system cursor; automatically shows matching sticker resize arrows on window borders).
      - **Drag Yarn Ball (submenu)**: `Hide on File Drag` (default — hides the yarn ball during Explorer/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always Show` / `Off (Push Pose Only)` (no yarn ball on any drag, Stretch push animation only).
+     - **Follow Speed (submenu)**: `Standard (Default)` keeps smooth tracking. `Fast (2×)` doubles the chase and dash speed caps. `Classic (v1.0.0)` restores the original chase and dash behavior for closer tracking, but the cat may jump on sharp flicks. Changes apply immediately and persist without affecting Windows pointer speed or the frame rate cap.
      - **Frame Rate Cap (submenu)**: `Auto (Adaptive)` (up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
      - **Checkmark Toggles**:
        - **Auto-Pause in Fullscreen** (default on): Automatically hides the cat, restores the system cursor, and unhooks mouse events (0% CPU) during fullscreen / borderless-fullscreen games or videos.

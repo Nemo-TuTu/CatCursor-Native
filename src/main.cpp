@@ -69,6 +69,9 @@ constexpr UINT IDM_YARN_OFF          = 1042;
 constexpr UINT IDM_LANG_AUTO         = 1045;
 constexpr UINT IDM_LANG_ZH           = 1046;
 constexpr UINT IDM_LANG_EN           = 1047;
+constexpr UINT IDM_FOLLOW_STANDARD   = 1050;
+constexpr UINT IDM_FOLLOW_FAST       = 1051;
+constexpr UINT IDM_FOLLOW_CLASSIC    = 1052;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
 
@@ -655,6 +658,7 @@ struct App {
     cat::CatCoat coat = cat::CatCoat::Calico;
     int sizeVal = 78; // 55, 78, 116
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
+    cat::FollowSpeed followSpeed = cat::FollowSpeed::Standard;
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
     LangMode langMode = LangMode::Auto;
@@ -809,6 +813,10 @@ struct App {
         if (f >> lm && (lm >= 0 && lm <= 2)) {
             langMode = static_cast<LangMode>(lm);
         }
+        int speed = 0;
+        if (f >> speed && speed >= 0 && speed <= static_cast<int>(cat::FollowSpeed::Classic)) {
+            followSpeed = static_cast<cat::FollowSpeed>(speed);
+        }
         return true;
     }
 
@@ -822,7 +830,8 @@ struct App {
           << (hideFromCapture ? 1 : 0) << "\n"
           << (funAnimations ? 1 : 0) << "\n"
           << (fadeOnTextSelect ? 1 : 0) << "\n"
-          << static_cast<int>(langMode) << "\n";
+          << static_cast<int>(langMode) << "\n"
+          << static_cast<int>(followSpeed) << "\n";
         f.flush();
         return f.good();
     }
@@ -859,6 +868,10 @@ struct App {
         if (readDword(L"FunAnimations", v) && v <= 1) { funAnimations = (v != 0); anyLoaded = true; }
         if (readDword(L"FadeOnTextSelect", v) && v <= 1) { fadeOnTextSelect = (v != 0); anyLoaded = true; }
         if (readDword(L"Language", v) && v <= 2) { langMode = static_cast<LangMode>(v); anyLoaded = true; }
+        if (readDword(L"FollowSpeed", v) && v <= static_cast<DWORD>(cat::FollowSpeed::Classic)) {
+            followSpeed = static_cast<cat::FollowSpeed>(v);
+            anyLoaded = true;
+        }
         RegCloseKey(key);
         return anyLoaded;
     }
@@ -888,6 +901,7 @@ struct App {
         writeDword(L"FunAnimations", funAnimations ? 1u : 0u);
         writeDword(L"FadeOnTextSelect", fadeOnTextSelect ? 1u : 0u);
         writeDword(L"Language", static_cast<DWORD>(langMode));
+        writeDword(L"FollowSpeed", static_cast<DWORD>(followSpeed));
         RegCloseKey(key);
         return ok;
     }
@@ -1054,6 +1068,7 @@ struct App {
             IDM_SIZE_SMALL, IDM_SIZE_MEDIUM, IDM_SIZE_LARGE,
             IDM_CUR_CATNIP, IDM_CUR_CATNIP_STATIC, IDM_CUR_LASER_DOT, IDM_CUR_NATIVE,
             IDM_YARN_HIDE_FILE, IDM_YARN_ALWAYS, IDM_YARN_OFF,
+            IDM_FOLLOW_STANDARD, IDM_FOLLOW_FAST, IDM_FOLLOW_CLASSIC,
             IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
             IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
             IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
@@ -1067,6 +1082,7 @@ struct App {
         st.sizeVal = sizeVal;
         st.cursorStyle = static_cast<int>(cursorStyle);
         st.yarnMode = static_cast<int>(yarnMode);
+        st.followSpeed = static_cast<int>(followSpeed);
         st.fpsCap = fpsCap;
         st.langMode = static_cast<int>(langMode);
         st.isEnglish = useEnglish();
@@ -1090,6 +1106,14 @@ struct App {
             case IDM_SIZE_SMALL:  sizeVal = 55;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
             case IDM_SIZE_MEDIUM: sizeVal = 78;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
             case IDM_SIZE_LARGE:  sizeVal = 116; updateSpriteSizes(); savePrefs(); redrawNow = true; break;
+            case IDM_FOLLOW_STANDARD:
+            case IDM_FOLLOW_FAST:
+            case IDM_FOLLOW_CLASSIC:
+                followSpeed = cmdId == IDM_FOLLOW_FAST ? cat::FollowSpeed::Fast :
+                              cmdId == IDM_FOLLOW_CLASSIC ? cat::FollowSpeed::Classic : cat::FollowSpeed::Standard;
+                if (ctrl) ctrl->setFollowSpeed(followSpeed);
+                savePrefs();
+                break;
             case IDM_FPS_AUTO:    fpsCap = 0;    savePrefs(); break;
             case IDM_FPS_60:      fpsCap = 60;   savePrefs(); break;
             case IDM_FPS_30:      fpsCap = 30;   savePrefs(); break;
@@ -1324,6 +1348,7 @@ struct App {
         if (!ctrl) {
             ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
             ctrl->setBounds(viewW, viewH);
+            ctrl->setFollowSpeed(followSpeed);
             ctrl->setFunAnimations(funAnimations);
             lastTickMs = now - 16.0;
         }
@@ -2493,6 +2518,28 @@ int runSelfTest(HINSTANCE hInst) {
         if (maxStepDip > 60.0 || prevOut.away > 25.0) noTeleportOk = false;
     }
 
+    // Sweep 1200 DIP in 200 ms. Measure the remaining paw-to-pointer gap, not frame rate.
+    bool followSpeedOk = true;
+    for (int hz : {30, 60, 120}) {
+        auto sweepGap = [hz](cat::FollowSpeed speed) {
+            cat::CatController tc(400.0, 300.0, 0.78, false);
+            tc.setBounds(2560.0, 1440.0);
+            tc.setFunAnimations(false);
+            tc.setFollowSpeed(speed);
+            double gap = 0.0;
+            for (int i = 0; i <= hz / 5; ++i) {
+                double t = 1000.0 + i * 1000.0 / hz;
+                tc.pointerMove(400.0 + i * 6000.0 / hz, 300.0, t);
+                gap = tc.update(1.0 / hz, t).away;
+            }
+            return gap;
+        };
+        double standard = sweepGap(cat::FollowSpeed::Standard);
+        double fast = sweepGap(cat::FollowSpeed::Fast);
+        double classic = sweepGap(cat::FollowSpeed::Classic);
+        if (!(classic < 60.0 && classic < fast && fast < standard)) followSpeedOk = false;
+    }
+
     // Verify cross-monitor coordinate remapping preserves exact physical desktop coordinates (zero monitor-switch jump)
     bool remapOk = true;
     {
@@ -2594,6 +2641,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->hideFromCapture = true;
         wApp->fadeOnTextSelect = false;
         wApp->langMode = LangMode::En;
+        wApp->followSpeed = cat::FollowSpeed::Classic;
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
         CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
@@ -2603,8 +2651,16 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->coat != wApp->coat || rFile->sizeVal != wApp->sizeVal || rFile->fpsCap != wApp->fpsCap ||
             rFile->cursorStyle != wApp->cursorStyle || rFile->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
-            rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode) {
+            rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode ||
+            rFile->followSpeed != wApp->followSpeed) {
             prefsOk = false;
+        }
+        // Legacy v1.1.3 files end after Language; a missing or invalid speed must keep Standard.
+        for (const char* suffix : {"", "-1\n", "3\n"}) {
+            std::ofstream(tmpPref, std::ios::trunc) << "black\n78\n60\n1\n1\n1\n0\n1\n1\n2\n" << suffix;
+            auto legacy = std::make_unique<App>();
+            if (!legacy->loadPrefsFromFile(tmpPref) || legacy->langMode != LangMode::En ||
+                legacy->followSpeed != cat::FollowSpeed::Standard) prefsOk = false;
         }
         DeleteFileW(tmpPref.c_str());
 
@@ -2614,7 +2670,8 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->coat != wApp->coat || rReg->sizeVal != wApp->sizeVal || rReg->fpsCap != wApp->fpsCap ||
             rReg->cursorStyle != wApp->cursorStyle || rReg->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
-            rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode) {
+            rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode ||
+            rReg->followSpeed != wApp->followSpeed) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
@@ -3042,6 +3099,26 @@ int runSelfTest(HINSTANCE hInst) {
             if (clickCount != 2 || clickedCmd != IDM_FUN_ANIMS || tm.isOpen()) trayMenuOk = false;
             tm.close();
         }
+        // Exercise the live command path with selfTest enabled (never saves user preferences).
+        for (UINT cmd : {IDM_FOLLOW_FAST, IDM_FOLLOW_CLASSIC, IDM_FOLLOW_STANDARD}) {
+            if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                         [&]() { return app.getTrayMenuState(); },
+                         [&](UINT cid, bool) { app.handleCommand(cid); }, false, false)) {
+                trayMenuOk = false;
+                break;
+            }
+            int x = 0, y = 0;
+            if (!tm.getMainSubmenuCenter(6, x, y)) trayMenuOk = false;
+            SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+            if (!tm.isSubOpen() || !tm.getSubItemCenterByCmd(cmd, x, y)) {
+                trayMenuOk = false;
+                tm.close();
+                break;
+            }
+            SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+            SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+            if (tm.isOpen() || app.getTrayMenuState().followSpeed != static_cast<int>(cmd - IDM_FOLLOW_STANDARD)) trayMenuOk = false;
+        }
         if (tm.isOpen() || tm.isSubOpen()) trayMenuOk = false;
         DWORD gdiM1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         DWORD usrM1 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
@@ -3062,6 +3139,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " sleep_tier=" << sleepTier
         << " fs_detect=" << (fsTestOk ? "true" : "false")
         << " no_teleport=" << (noTeleportOk ? "true" : "false")
+        << " follow_speed_ok=" << (followSpeedOk ? "true" : "false")
         << " max_step_dip=" << maxStepDip
         << " remap_ok=" << (remapOk ? "true" : "false")
         << " yarn_mode_ok=" << (yarnModeOk ? "true" : "false")
@@ -3083,7 +3161,7 @@ int runSelfTest(HINSTANCE hInst) {
         << "\n";
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
-        !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk ||
+        !noTeleportOk || !followSpeedOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk ||
         !dizzyOk || !funAnimsOk || !displayChangeOk || !textFadeOk || !trayMenuOk) return 3;
     return 0;
 }

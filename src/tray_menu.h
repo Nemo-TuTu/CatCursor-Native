@@ -31,6 +31,7 @@ public:
         int sizeVal = 78;          // 55, 78, 116
         int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 2=CatnipStatic, 3=LaserDot
         int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
+        int followSpeed = 0;       // 0=Standard, 1=Fast, 2=Classic
         int fpsCap = 0;            // 0=Auto, 60, 30
         int langMode = 0;          // 0=Auto, 1=Zh, 2=En
         bool isEnglish = false;    // resolved display language
@@ -52,6 +53,7 @@ public:
         UINT sizeSmall, sizeMedium, sizeLarge;
         UINT curCatnip, curCatnipStatic, curLaserDot, curNative;
         UINT yarnHideFile, yarnAlways, yarnOff;
+        UINT followStandard, followFast, followClassic;
         UINT fpsAuto, fps60, fps30;
         UINT langAuto, langZh, langEn;
         UINT autoFs, funAnims, textFade, hideCapture, autoStart;
@@ -349,6 +351,7 @@ private:
         Size,
         Cursor,
         Yarn,
+        Follow,
         Fps,
         Globe,
         Pause,
@@ -718,6 +721,7 @@ private:
         addRow(RowKind::Submenu, IconId::Size,   0, 0, 1, false, L"猫咪尺寸",   L"Cat Size");
         addRow(RowKind::Submenu, IconId::Cursor, 0, 0, 2, false, L"指针样式",   L"Cursor Style");
         addRow(RowKind::Submenu, IconId::Yarn,   0, 0, 3, false, L"拖动毛线球", L"Drag Yarn Ball");
+        addRow(RowKind::Submenu, IconId::Follow, 0, 0, 6, false, L"跟随指针速度", L"Follow Speed");
         addRow(RowKind::Submenu, IconId::Fps,    0, 0, 4, false, L"刷新率上限", L"Frame Rate Cap");
 
         addDiv();
@@ -781,6 +785,14 @@ private:
                     {ids_.yarnHideFile, 1, L"拖动文件时隐藏", L"Hide on File Drag"},
                     {ids_.yarnAlways,   0, L"始终显示",       L"Always Show"},
                     {ids_.yarnOff,      2, L"仅伸爪推动",     L"Off (Push Pose Only)"},
+                };
+                break;
+            case 6: // Follow Speed
+                wDip = isEnglish ? 188.0 : 174.0;
+                opts = {
+                    {ids_.followStandard, 0, L"标准（默认）", L"Standard (Default)"},
+                    {ids_.followFast,     1, L"快速（2×）", L"Fast (2×)"},
+                    {ids_.followClassic,  2, L"经典跟手（v1.0.0）", L"Classic (v1.0.0)"},
                 };
                 break;
             case 4: // FPS Cap
@@ -1116,6 +1128,7 @@ private:
                 case 3: return st.yarnMode == it.val;
                 case 4: return st.fpsCap == it.val;
                 case 5: return st.langMode == it.val;
+                case 6: return st.followSpeed == it.val;
             }
         }
         return false;
@@ -1175,6 +1188,16 @@ private:
                 c.beginPath();
                 c.moveTo(cx - 4.0, cy - 2.6); c.quadraticCurveTo(cx, cy - 0.4, cx + 4.4, cy - 1.6);
                 c.moveTo(cx - 4.5, cy + 1.2); c.quadraticCurveTo(cx + 0.2, cy + 2.8, cx + 3.8, cy + 2.4);
+                c.stroke();
+                break;
+            }
+            case IconId::Follow: {
+                c.beginPath();
+                for (double x : {cx - 5.0, cx}) {
+                    c.moveTo(x, cy - 4.0);
+                    c.lineTo(x + 4.0, cy);
+                    c.lineTo(x, cy + 4.0);
+                }
                 c.stroke();
                 break;
             }

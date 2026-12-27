@@ -17,6 +17,8 @@ enum class PawSide {
     Both = 2
 };
 
+enum class FollowSpeed { Standard = 0, Fast = 1, Classic = 2 };
+
 // Exact port of CatController + Shake detector from Resources/cat.js.
 class CatController {
 public:
@@ -172,6 +174,13 @@ public:
         bA_.d += clamp(S, -600.0, 600.0);
         bA_.dir = (S >= 0.0) ? 1.0 : -1.0;
         bA_.until = std::max(bA_.until, std::min(nowMs, lV_ + 100.0) + TUNE_ROLL_QUIET * 1000.0);
+    }
+
+    void setFollowSpeed(FollowSpeed speed) {
+        if (speed == followSpeed_) return;
+        followSpeed_ = speed;
+        chaseV_ = 720.0;
+        if (w_.active) startDash(); // Recompute the active dash without resetting the pose or position.
     }
 
     void setFunAnimations(bool enabled) {
@@ -1480,9 +1489,15 @@ private:
 
     void startDash() {
         double dist = std::max(0.0, std::hypot(wq(RA_.x) - t_.x, Bq(RA_.y) - t_.z) - oA_);
+        if (followSpeed_ == FollowSpeed::Classic) {
+            w_ = {true, 0.0, clamp(dist / 0.3, 500.0, 9000.0)};
+            return;
+        }
         double curSpd = std::min(std::hypot(l_.x, l_.z), 900.0);
-        w_ = {true, std::max(curSpd, 220.0), clamp(dist / 0.32, 650.0, 2600.0)};
+        w_ = {true, std::max(curSpd, 220.0), clamp(dist / 0.32, 650.0, 2600.0) * followMultiplier()};
     }
+
+    double followMultiplier() const { return followSpeed_ == FollowSpeed::Fast ? 2.0 : 1.0; }
 
     void checkShake(double nowMs) {
         shakeRes_ = shake_.read(nowMs);
@@ -1604,16 +1619,25 @@ private:
         } else if (m > oA_) {
             double x = m - oA_, gA;
             if (w_.active) {
-                w_.max = std::min(2600.0, std::max(w_.max, x / 0.35));
-                w_.v = std::min({w_.v + std::max(w_.max / 0.09, 3600.0) * dt, w_.max, x / 0.065 + 60.0});
+                if (followSpeed_ == FollowSpeed::Classic) {
+                    w_.max = std::max(w_.max, x / 0.35);
+                    w_.v = std::min({w_.v + w_.max / 0.07 * dt, w_.max, x / 0.055 + 40.0});
+                } else {
+                    double factor = followMultiplier();
+                    w_.max = std::min(2600.0 * factor, std::max(w_.max, x / 0.35 * factor));
+                    w_.v = std::min({w_.v + std::max(w_.max / 0.09, 3600.0 * factor) * dt, w_.max, x / 0.065 + 60.0});
+                }
                 gA = std::max(0.0, x - w_.v * dt);
                 if (gA < 5.0) w_.active = false;
+            } else if (followSpeed_ == FollowSpeed::Classic) {
+                // v1.0.0 bounds the remaining gap, not velocity. Large flicks can jump by design.
+                gA = std::min(x * std::exp(-dt / 0.026), 34.0);
             } else {
                 // Smooth velocity-bounded chase (eliminates hard 34-unit leash teleport on sharp turns/flicks)
                 double targetSpd = mix(720.0, 2400.0, ss(35.0, 380.0, x));
                 chaseV_ = std::min(targetSpd, chaseV_ + 6800.0 * dt);
                 double wantStep = x * (1.0 - std::exp(-dt / 0.028));
-                double maxStep = chaseV_ * dt;
+                double maxStep = chaseV_ * followMultiplier() * dt;
                 gA = std::max(0.0, x - std::min(wantStep, maxStep));
             }
             t_.x += S / m * (x - gA);
@@ -1932,6 +1956,7 @@ private:
     Vec2 t_{0, 0}, l_{0, 0}, C_{0, 0};
     double q_ = HA, V_ = 0.0, r_ = 0.0, g_ = HA;
     struct { bool active = false; double v = 0, max = 0; } w_;
+    FollowSpeed followSpeed_ = FollowSpeed::Standard;
     double chaseV_ = 720.0;
     double L_ = 0.0, EA_ = 0.0;
     bool P_ = false;
