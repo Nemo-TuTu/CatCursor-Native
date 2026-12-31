@@ -4370,8 +4370,7 @@ int runSelfTest(HINSTANCE hInst) {
             if (cat::isTextOrSpreadsheetCursorPixels(colSplit.data(), 24, 24, 12.0, 12.0)) textFadeFailMask |= (1u << 11);
 
             // Real Win32 HCURSOR round-trips (both 32-bit masked color cursor and 1-bit monochrome AND/XOR cursor)
-            // with 0 GDI handle leak.
-            DWORD gdiC0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            // with warm-up + 10x steady-state 0 GDI/USER handle leak verification.
             BITMAPV5HEADER bi{};
             bi.bV5Size = sizeof(BITMAPV5HEADER);
             bi.bV5Width = 24;
@@ -4396,6 +4395,7 @@ int runSelfTest(HINSTANCE hInst) {
                 }
             }
             HBITMAP hMsk = CreateBitmap(24, 24, 1, 1, mskBits);
+            HCURSOR hTestCur = nullptr;
             if (hCol && cBits && hMsk) {
                 std::memcpy(cBits, excelCross.data(), excelCross.size() * 4);
                 ICONINFO ciInfo{};
@@ -4404,14 +4404,11 @@ int runSelfTest(HINSTANCE hInst) {
                 ciInfo.yHotspot = 12;
                 ciInfo.hbmColor = hCol;
                 ciInfo.hbmMask = hMsk;
-                HICON hTestCur = CreateIconIndirect(&ciInfo);
-                if (!hTestCur || !inspectCustomWinCursorAsText(static_cast<HCURSOR>(hTestCur))) textFadeFailMask |= (1u << 12);
-                if (hTestCur) DestroyIcon(hTestCur);
+                hTestCur = static_cast<HCURSOR>(CreateIconIndirect(&ciInfo));
+                if (!hTestCur || !inspectCustomWinCursorAsText(hTestCur)) textFadeFailMask |= (1u << 12);
             } else {
                 textFadeFailMask |= (1u << 13);
             }
-            if (hCol) DeleteObject(hCol);
-            if (hMsk) DeleteObject(hMsk);
 
             // Also verify classic 1-bit monochrome AND/XOR cursor (hbmColor=nullptr, height=2*h, Excel/WPS style)
             uint8_t monoBits[48 * 4]{};
@@ -4426,6 +4423,7 @@ int runSelfTest(HINSTANCE hInst) {
                 }
             }
             HBITMAP hMonoMsk = CreateBitmap(24, 48, 1, 1, monoBits);
+            HCURSOR hMonoCur = nullptr;
             if (hMonoMsk) {
                 ICONINFO mInfo{};
                 mInfo.fIcon = FALSE;
@@ -4433,14 +4431,29 @@ int runSelfTest(HINSTANCE hInst) {
                 mInfo.yHotspot = 12;
                 mInfo.hbmMask = hMonoMsk;
                 mInfo.hbmColor = nullptr;
-                HICON hMonoCur = CreateIconIndirect(&mInfo);
-                if (!hMonoCur || !inspectCustomWinCursorAsText(static_cast<HCURSOR>(hMonoCur))) textFadeFailMask |= (1u << 14);
-                if (hMonoCur) DestroyIcon(hMonoCur);
-                DeleteObject(hMonoMsk);
+                hMonoCur = static_cast<HCURSOR>(CreateIconIndirect(&mInfo));
+                if (!hMonoCur || !inspectCustomWinCursorAsText(hMonoCur)) textFadeFailMask |= (1u << 14);
             } else {
                 textFadeFailMask |= (1u << 15);
             }
-            if (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) != gdiC0) textFadeFailMask |= (1u << 16);
+
+            // Steady-state 10x leak check after first-use Win32 GDI/USER cursor cache warm-up
+            DWORD gdiC0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            DWORD usrC0 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+            for (int iter = 0; iter < 10; ++iter) {
+                if (hTestCur && !inspectCustomWinCursorAsText(hTestCur)) textFadeFailMask |= (1u << 12);
+                if (hMonoCur && !inspectCustomWinCursorAsText(hMonoCur)) textFadeFailMask |= (1u << 14);
+            }
+            if (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) != gdiC0 ||
+                GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) != usrC0) {
+                textFadeFailMask |= (1u << 16);
+            }
+
+            if (hTestCur) DestroyCursor(hTestCur);
+            if (hMonoCur) DestroyCursor(hMonoCur);
+            if (hCol) DeleteObject(hCol);
+            if (hMsk) DeleteObject(hMsk);
+            if (hMonoMsk) DeleteObject(hMonoMsk);
         }
     }
     bool textFadeOk = (textFadeFailMask == 0);
