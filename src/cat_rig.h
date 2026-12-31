@@ -1858,10 +1858,6 @@ private:
         // over the cheek). Eliminates whole-leg threshold pops, silhouette-rim jumps, sibling-leg
         // mutual clipping, and curled-tail vs leg conflicts across all 360 degrees (Issue #8, #9, #18).
         auto paintCloserWhiteLegs = [&](bool frontPawsOverHead) {
-            constexpr int kBodyMask    = (1 << PART_BODY);
-            constexpr int kHeadMask    = (1 << PART_SKULL) | (1 << PART_EARL) | (1 << PART_EARR);
-            constexpr int kSkipNonHead = ~kHeadMask;
-
             ctx.setFillStyle(colWhite);
             for (int idx = 0; idx < 4; ++idx) {
                 const auto& lg = rig.legs[idx];
@@ -1877,6 +1873,9 @@ private:
                 double r1 = lg.front ? 5.6 : 5.4;
 
                 auto legVis = [&](const Proj2& pt) -> double {
+                    constexpr int kBodyMask    = (1 << PART_BODY);
+                    constexpr int kHeadMask    = (1 << PART_SKULL) | (1 << PART_EARL) | (1 << PART_EARR);
+                    constexpr int kSkipNonHead = ~kHeadMask;
                     if (!frontPawsOverHead) {
                         return 1.0 - occlusionAt(pt.x, pt.y, pt.depth + 2.0, kBodyMask, 2.5);
                     }

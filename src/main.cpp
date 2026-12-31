@@ -4573,14 +4573,14 @@ int runSelfTest(HINSTANCE hInst) {
             if (tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
                         [&]() { return app.getTrayMenuState(); },
                         [&](UINT cid, bool) { clickedCmd = cid; ++clickCount; }, false, false)) {
-                int bx = 0, by = 0, px = 0, py = 0, tgx = 0, tgy = 0, edx = 0, edy = 0, rsx = 0, rsy = 0;
+                int bx = 0, by = 0, pkx = 0, pky = 0, tgx = 0, tgy = 0, edx = 0, edy = 0, rsx = 0, rsy = 0;
                 // Behavior & Follow (subIdx=3) must stay clean without hotkey items
                 if (!tm.getMainSubmenuCenter(3, bx, by)) trayMenuOk = false;
                 SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(bx, by));
                 if (!tm.isSubOpen() || tm.getSubItemCenterByCmd(IDM_HOTKEY_TOGGLE, tgx, tgy)) trayMenuOk = false;
                 // Pause Shortcut submenu (subIdx=8) right below Pause Cat exposes Toggle / Customize / Reset
-                if (!tm.getMainSubmenuCenter(8, px, py)) trayMenuOk = false;
-                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(px, py));
+                if (!tm.getMainSubmenuCenter(8, pkx, pky)) trayMenuOk = false;
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(pkx, pky));
                 if (!tm.isSubOpen() ||
                     !tm.getSubItemCenterByCmd(IDM_HOTKEY_TOGGLE, tgx, tgy) ||
                     !tm.getSubItemCenterByCmd(IDM_HOTKEY_EDIT, edx, edy) ||
