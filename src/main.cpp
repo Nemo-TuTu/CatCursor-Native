@@ -598,15 +598,36 @@ bool inspectCustomWinCursorAsText(HCURSOR hCur) {
                 bi.bmiHeader.biBitCount = 32;
                 bi.bmiHeader.biCompression = BI_RGB;
                 if (GetDIBits(hdc, ii.hbmColor, 0, static_cast<UINT>(h), px.data(), &bi, DIB_RGB_COLORS)) {
-                    uint32_t maxA = 0;
-                    for (uint32_t p : px) maxA = std::max(maxA, (p >> 24) & 0xFFu);
-                    if (maxA == 0 && ii.hbmMask) {
-                        // Legacy non-alpha color cursor: transparency lives in the 1-bit AND mask (0=opaque, 1=transparent).
-                        std::vector<uint32_t> mpx(static_cast<size_t>(w) * h, 0u);
-                        if (GetDIBits(hdc, ii.hbmMask, 0, static_cast<UINT>(h), mpx.data(), &bi, DIB_RGB_COLORS)) {
-                            for (size_t i = 0; i < px.size(); ++i) {
-                                bool transparent = (mpx[i] & 0xFFFFFFu) != 0u;
-                                px[i] = transparent ? 0u : (0xFF000000u | (px[i] & 0x00FFFFFFu));
+                    uint32_t maxA = 0, minA = 255;
+                    for (uint32_t p : px) {
+                        uint32_t a = (p >> 24) & 0xFFu;
+                        if (a > maxA) maxA = a;
+                        if (a < minA) minA = a;
+                    }
+                    if ((maxA == 0 || minA == 255) && ii.hbmMask) {
+                        // Non-alpha / opaque-alpha color cursor (or non-32bpp DDB): transparency lives in 1-bit AND mask.
+                        BITMAP mbm{};
+                        if (GetObjectW(ii.hbmMask, sizeof(mbm), &mbm) && mbm.bmWidth == w && mbm.bmHeight == h) {
+                            BITMAPINFO mbi{};
+                            mbi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                            mbi.bmiHeader.biWidth = w;
+                            mbi.bmiHeader.biHeight = -h;
+                            mbi.bmiHeader.biPlanes = 1;
+                            mbi.bmiHeader.biBitCount = 32;
+                            mbi.bmiHeader.biCompression = BI_RGB;
+                            std::vector<uint32_t> mpx(static_cast<size_t>(w) * h, 0u);
+                            if (GetDIBits(hdc, ii.hbmMask, 0, static_cast<UINT>(h), mpx.data(), &mbi, DIB_RGB_COLORS)) {
+                                for (size_t i = 0; i < px.size(); ++i) {
+                                    bool andBit = (mpx[i] & 0xFFFFFFu) != 0u;
+                                    uint32_t rgb = px[i] & 0x00FFFFFFu;
+                                    if (andBit && rgb == 0u) {
+                                        px[i] = 0u; // transparent
+                                    } else if (andBit) {
+                                        px[i] = 0xFF808080u; // XOR-inverted visible pixel
+                                    } else {
+                                        px[i] = 0xFF000000u | rgb; // opaque color pixel
+                                    }
+                                }
                             }
                         }
                     }
@@ -4277,56 +4298,56 @@ int runSelfTest(HINSTANCE hInst) {
     }
 
     // Verify text-selection / I-beam auto-fade (hardware alpha fade down & restore, zero yarn overlap)
-    bool textFadeOk = true;
+    unsigned int textFadeFailMask = 0;
     {
-        if (LoadCursorW(nullptr, IDC_IBEAM) == LoadCursorW(nullptr, IDC_ARROW)) textFadeOk = false;
+        if (LoadCursorW(nullptr, IDC_IBEAM) == LoadCursorW(nullptr, IDC_ARROW)) textFadeFailMask |= (1u << 0);
         app.fadeOnTextSelect = true;
         // Verify yarn active during hover fades in sync & switches cleanly to textSelecting when entering text
         app.beginYarn(center.x / app.dpiScale, center.y / app.dpiScale);
         app.dragging = true;
         app.switchYarnToTextSelect();
-        if (app.yarnActive || app.dragging || !app.textSelecting) textFadeOk = false;
+        if (app.yarnActive || app.dragging || !app.textSelecting) textFadeFailMask |= (1u << 1);
         app.textHoverActive = true;
         for (int i = 0; i < 25; ++i) { t += 16.0; app.renderFrame(t); }
-        if (app.catAlpha > 72.0 || app.yarnActive) textFadeOk = false;
+        if (app.catAlpha > 72.0 || app.yarnActive) textFadeFailMask |= (1u << 2);
         app.textSelecting = false;
         for (int i = 0; i < 30; ++i) { t += 16.0; app.renderFrame(t); }
-        if (app.catAlpha < 108.0 || app.catAlpha > 142.0) textFadeOk = false;
+        if (app.catAlpha < 108.0 || app.catAlpha > 142.0) textFadeFailMask |= (1u << 3);
         app.textHoverActive = false;
         for (int i = 0; i < 40; ++i) { t += 16.0; app.renderFrame(t); }
-        if (app.catAlpha < 250.0) textFadeOk = false;
+        if (app.catAlpha < 250.0) textFadeFailMask |= (1u << 4);
         // Also verify active typing fade (~31%) and custom global opacity ceiling (60% -> ~153)
         app.typingActive = true;
         for (int i = 0; i < 30; ++i) { t += 16.0; app.renderFrame(t); }
-        if (app.catAlpha < 64.0 || app.catAlpha > 92.0) textFadeOk = false;
+        if (app.catAlpha < 64.0 || app.catAlpha > 92.0) textFadeFailMask |= (1u << 5);
         app.typingActive = false;
         app.opacityPct = 60;
         for (int i = 0; i < 35; ++i) { t += 16.0; app.renderFrame(t); }
-        if (app.catAlpha < 144.0 || app.catAlpha > 162.0) textFadeOk = false;
+        if (app.catAlpha < 144.0 || app.catAlpha > 162.0) textFadeFailMask |= (1u << 6);
         app.opacityPct = 100;
         for (int i = 0; i < 40; ++i) { t += 16.0; app.renderFrame(t); }
-        if (app.catAlpha < 250.0) textFadeOk = false;
+        if (app.catAlpha < 250.0) textFadeFailMask |= (1u << 7);
 
         // Verify custom spreadsheet '+' & custom I-beam shape classifier (WPS / Excel) + 0 GDI leaks on Win32 HCURSOR
         {
             auto makeBlank = [](int s) { return std::vector<uint32_t>(static_cast<size_t>(s) * s, 0u); };
-            auto fillRect = [](std::vector<uint32_t>& px, int s, int x0, int y0, int x1, int y1, uint32_t col) {
+            auto fillRect = [](std::vector<uint32_t>& buf, int s, int x0, int y0, int x1, int y1, uint32_t col) {
                 for (int y = std::max(0, y0); y <= std::min(s - 1, y1); ++y)
                     for (int x = std::max(0, x0); x <= std::min(s - 1, x1); ++x)
-                        px[static_cast<size_t>(y) * s + x] = col;
+                        buf[static_cast<size_t>(y) * s + x] = col;
             };
             auto excelCross = makeBlank(24);
             fillRect(excelCross, 24, 9, 3, 15, 21, 0xFF000000u);
             fillRect(excelCross, 24, 3, 9, 21, 15, 0xFF000000u);
             fillRect(excelCross, 24, 10, 4, 14, 20, 0xFFFFFFFFu);
             fillRect(excelCross, 24, 4, 10, 20, 14, 0xFFFFFFFFu);
-            if (!cat::isTextOrSpreadsheetCursorPixels(excelCross.data(), 24, 24, 12.0, 12.0)) textFadeOk = false;
+            if (!cat::isTextOrSpreadsheetCursorPixels(excelCross.data(), 24, 24, 12.0, 12.0)) textFadeFailMask |= (1u << 8);
 
             auto customBeam = makeBlank(24);
             fillRect(customBeam, 24, 7, 3, 15, 4, 0xFF000000u);
             fillRect(customBeam, 24, 10, 3, 12, 20, 0xFF000000u);
             fillRect(customBeam, 24, 7, 19, 15, 20, 0xFF000000u);
-            if (!cat::isTextOrSpreadsheetCursorPixels(customBeam.data(), 24, 24, 11.0, 11.5)) textFadeOk = false;
+            if (!cat::isTextOrSpreadsheetCursorPixels(customBeam.data(), 24, 24, 11.0, 11.5)) textFadeFailMask |= (1u << 9);
 
             auto moveAll = makeBlank(24);
             fillRect(moveAll, 24, 11, 2, 13, 22, 0xFF000000u);
@@ -4337,7 +4358,7 @@ int runSelfTest(HINSTANCE hInst) {
                 fillRect(moveAll, 24, 2 + k, 12 - k, 2 + k, 12 + k, 0xFF000000u);
                 fillRect(moveAll, 24, 22 - k, 12 - k, 22 - k, 12 + k, 0xFF000000u);
             }
-            if (cat::isTextOrSpreadsheetCursorPixels(moveAll.data(), 24, 24, 12.0, 12.0)) textFadeOk = false;
+            if (cat::isTextOrSpreadsheetCursorPixels(moveAll.data(), 24, 24, 12.0, 12.0)) textFadeFailMask |= (1u << 10);
 
             auto colSplit = makeBlank(24);
             fillRect(colSplit, 24, 11, 4, 13, 20, 0xFF000000u);
@@ -4346,9 +4367,10 @@ int runSelfTest(HINSTANCE hInst) {
                 fillRect(colSplit, 24, 3 + k, 12 - k, 3 + k, 12 + k, 0xFF000000u);
                 fillRect(colSplit, 24, 21 - k, 12 - k, 21 - k, 12 + k, 0xFF000000u);
             }
-            if (cat::isTextOrSpreadsheetCursorPixels(colSplit.data(), 24, 24, 12.0, 12.0)) textFadeOk = false;
+            if (cat::isTextOrSpreadsheetCursorPixels(colSplit.data(), 24, 24, 12.0, 12.0)) textFadeFailMask |= (1u << 11);
 
-            // Real Win32 HCURSOR round-trip via inspectCustomWinCursorAsText with 0 GDI handle leak
+            // Real Win32 HCURSOR round-trips (both 32-bit masked color cursor and 1-bit monochrome AND/XOR cursor)
+            // with 0 GDI handle leak.
             DWORD gdiC0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
             BITMAPV5HEADER bi{};
             bi.bV5Size = sizeof(BITMAPV5HEADER);
@@ -4363,7 +4385,16 @@ int runSelfTest(HINSTANCE hInst) {
             HDC scr = GetDC(nullptr);
             HBITMAP hCol = CreateDIBSection(scr, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &cBits, nullptr, 0);
             ReleaseDC(nullptr, scr);
+            // Build valid 1-bit AND mask (bit=1 for transparent background, bit=0 for opaque cross)
+            // so color cursors also verify cleanly on headless / non-32bpp display surfaces.
             uint8_t mskBits[24 * 4]{};
+            for (int y = 0; y < 24; ++y) {
+                for (int x = 0; x < 24; ++x) {
+                    if ((excelCross[static_cast<size_t>(y) * 24 + x] >> 24) == 0u) {
+                        mskBits[y * 4 + (x >> 3)] |= static_cast<uint8_t>(0x80u >> (x & 7));
+                    }
+                }
+            }
             HBITMAP hMsk = CreateBitmap(24, 24, 1, 1, mskBits);
             if (hCol && cBits && hMsk) {
                 std::memcpy(cBits, excelCross.data(), excelCross.size() * 4);
@@ -4374,16 +4405,45 @@ int runSelfTest(HINSTANCE hInst) {
                 ciInfo.hbmColor = hCol;
                 ciInfo.hbmMask = hMsk;
                 HICON hTestCur = CreateIconIndirect(&ciInfo);
-                if (!hTestCur || !inspectCustomWinCursorAsText(static_cast<HCURSOR>(hTestCur))) textFadeOk = false;
+                if (!hTestCur || !inspectCustomWinCursorAsText(static_cast<HCURSOR>(hTestCur))) textFadeFailMask |= (1u << 12);
                 if (hTestCur) DestroyIcon(hTestCur);
             } else {
-                textFadeOk = false;
+                textFadeFailMask |= (1u << 13);
             }
             if (hCol) DeleteObject(hCol);
             if (hMsk) DeleteObject(hMsk);
-            if (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) != gdiC0) textFadeOk = false;
+
+            // Also verify classic 1-bit monochrome AND/XOR cursor (hbmColor=nullptr, height=2*h, Excel/WPS style)
+            uint8_t monoBits[48 * 4]{};
+            for (int y = 0; y < 24; ++y) {
+                for (int x = 0; x < 24; ++x) {
+                    uint32_t c = excelCross[static_cast<size_t>(y) * 24 + x];
+                    if ((c >> 24) == 0u) {
+                        monoBits[y * 4 + (x >> 3)] |= static_cast<uint8_t>(0x80u >> (x & 7));          // AND=1, XOR=0 (transparent)
+                    } else if ((c & 0x00FFFFFFu) != 0u) {
+                        monoBits[(y + 24) * 4 + (x >> 3)] |= static_cast<uint8_t>(0x80u >> (x & 7));   // AND=0, XOR=1 (white)
+                    }
+                }
+            }
+            HBITMAP hMonoMsk = CreateBitmap(24, 48, 1, 1, monoBits);
+            if (hMonoMsk) {
+                ICONINFO mInfo{};
+                mInfo.fIcon = FALSE;
+                mInfo.xHotspot = 12;
+                mInfo.yHotspot = 12;
+                mInfo.hbmMask = hMonoMsk;
+                mInfo.hbmColor = nullptr;
+                HICON hMonoCur = CreateIconIndirect(&mInfo);
+                if (!hMonoCur || !inspectCustomWinCursorAsText(static_cast<HCURSOR>(hMonoCur))) textFadeFailMask |= (1u << 14);
+                if (hMonoCur) DestroyIcon(hMonoCur);
+                DeleteObject(hMonoMsk);
+            } else {
+                textFadeFailMask |= (1u << 15);
+            }
+            if (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) != gdiC0) textFadeFailMask |= (1u << 16);
         }
     }
+    bool textFadeOk = (textFadeFailMask == 0);
 
     // Verify TranslucentTB-style cascading Fluent MenuFlyout renders cleanly in dark & light themes,
     // opens cascading submenus, dispatches real clicks, and leaks 0 GDI/USER handles.
@@ -4724,6 +4784,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " fun_mask=" << funMask
         << " display_change_ok=" << (displayChangeOk ? "true" : "false")
         << " text_fade_ok=" << (textFadeOk ? "true" : "false")
+        << " text_fade_fail_mask=" << textFadeFailMask
         << " tray_menu_ok=" << (trayMenuOk ? "true" : "false")
         << " hotkey_ok=" << (hotkeyOk ? "true" : "false")
         << " menu_gdi_delta=" << menuGdiDelta
