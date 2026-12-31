@@ -30,6 +30,79 @@ jobs:
           }
           powershell -ExecutionPolicy Bypass -File .\build.ps1
 
+      - name: Verify zero VEX/AVX instructions in user code (Issue #20)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $disasmFile = (Resolve-Path .\build).Path + '\disasm.txt'
+          $disBat = (Resolve-Path .\build).Path + '\disasm.bat'
+          "@echo off`r`ncall `"$vcvars`" >nul`r`ndumpbin /disasm `"$((Resolve-Path .\CatCursor.exe).Path)`" > `"$disasmFile`"`r`n" | Set-Content -Path $disBat -Encoding ASCII
+          cmd /c "`"$disBat`""
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $disasmFile)) { throw 'dumpbin /disasm failed' }
+
+          # Parse CatCursor.map to find exact address ranges of all .text functions compiled from main.obj
+          $mapPath = (Resolve-Path .\build\CatCursor.map).Path
+          $syms = New-Object System.Collections.Generic.List[object]
+          foreach ($rawLine in [System.IO.File]::ReadLines($mapPath)) {
+            $line = $rawLine.TrimEnd()
+            if ($line -match '^\s*0001:[0-9A-Fa-f]+\s+(\S+)\s+([0-9A-Fa-f]{16})\s+.*\s(\S+)$') {
+              $syms.Add([PSCustomObject]@{
+                Addr = [Convert]::ToUInt64($Matches[2], 16)
+                Name = $Matches[1]
+                Obj  = $Matches[3]
+              })
+            }
+          }
+          $sorted = @($syms | Sort-Object Addr)
+          $userRanges = New-Object System.Collections.Generic.List[object]
+          for ($i = 0; $i -lt $sorted.Count; $i++) {
+            $obj = $sorted[$i].Obj
+            if (($obj -ieq 'main.obj') -or ($obj -ilike '*\main.obj')) {
+              $j = $i + 1
+              while ($j -lt $sorted.Count -and $sorted[$j].Addr -eq $sorted[$i].Addr) { $j++ }
+              $endAddr = if ($j -lt $sorted.Count) { $sorted[$j].Addr } else { $sorted[$i].Addr + 0x10000 }
+              if ($endAddr -gt $sorted[$i].Addr -and
+                  ($userRanges.Count -eq 0 -or $sorted[$i].Addr -ge $userRanges[$userRanges.Count - 1].End)) {
+                $userRanges.Add([PSCustomObject]@{ Start = $sorted[$i].Addr; End = $endAddr; Name = $sorted[$i].Name })
+              }
+            }
+          }
+          if ($userRanges.Count -lt 20) {
+            throw "Map parsing found only $($userRanges.Count) main.obj functions; refusing to skip VEX audit."
+          }
+
+          # Scan disassembled instructions strictly within main.obj ranges for any VEX/EVEX (C4/C5/62 + v*)
+          # Note: dumpbin prints uppercase hex bytes (00..FF) and lowercase mnemonics (vpxor, mov, ...).
+          $rangeIdx = 0
+          $insCount = 0
+          $violations = New-Object System.Collections.Generic.List[string]
+          $reIns = [regex]::new('^\s*([0-9A-F]{8,16}):\s+([0-9A-F]{2})(?:\s+[0-9A-F]{2})*\s+([a-z][a-z0-9]*)(.*)$')
+          foreach ($line in [System.IO.File]::ReadLines($disasmFile)) {
+            $m = $reIns.Match($line)
+            if (!$m.Success) { continue }
+            $addr = [Convert]::ToUInt64($m.Groups[1].Value, 16)
+            while ($rangeIdx -lt $userRanges.Count -and $addr -ge $userRanges[$rangeIdx].End) { $rangeIdx++ }
+            if ($rangeIdx -ge $userRanges.Count) { break }
+            if ($addr -lt $userRanges[$rangeIdx].Start) { continue }
+            $insCount++
+            $b0 = $m.Groups[2].Value
+            $mnem = $m.Groups[3].Value
+            if (($b0 -eq 'C4' -or $b0 -eq 'C5' -or $b0 -eq '62') -and $mnem.StartsWith('v')) {
+              $violations.Add("0x$($m.Groups[1].Value) ($($userRanges[$rangeIdx].Name)): $mnem$($m.Groups[4].Value)")
+            }
+          }
+          Write-Host "Audited $($userRanges.Count) main.obj functions ($insCount instructions): $($violations.Count) unguarded VEX/AVX instructions."
+          if ($insCount -lt 1000) {
+            throw "Disassembly audit saw too few user instructions ($insCount); check dumpbin format."
+          }
+          if ($violations.Count -gt 0) {
+            $violations | Select-Object -First 20 | ForEach-Object { Write-Error "VEX violation: $_" }
+            throw "Found $($violations.Count) unguarded VEX/AVX instructions in user code (breaks non-AVX CPUs)!"
+          }
+
       - name: Run Windows self-test
         shell: pwsh
         run: |

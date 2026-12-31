@@ -774,6 +774,31 @@ private:
         return best;
     }
 
+    // C1-continuous occlusion in [0, 1] from ellipsoids matching includeMask against a sample at (x, y, z).
+    // Unlike hard depthAt() (which jumps from rimDepth to -1e9 at q2 == 1.0), this smoothly tapers
+    // silhouette coverage across sqrt(q2) in [1.0, 1.28], eliminating single-frame circle pops when
+    // tucked legs or curled tails graze body/skull rims during sleeping breathing (Issue #18).
+    double occlusionAt(double x, double y, double z, int includeMask, double zHalfBand = 2.5) const {
+        double maxOcc = 0.0;
+        for (int J = 0; J < ellCount_; ++J) {
+            if (!((includeMask >> part_[J]) & 1)) continue;
+            double G = x - ex_[J], X = y - ey_[J];
+            if (G * G + X * X > rSqSum_[J] * 1.75) continue;
+            double q2 = G * G * invXX_[J] + 2.0 * G * X * invXY_[J] + X * X * invYY_[J];
+            if (q2 >= 1.64) continue;
+            double edgeCov = (q2 <= 1.0) ? 1.0 : (1.0 - smooth(std::sqrt(q2), 1.0, 1.28));
+            if (edgeCov <= maxOcc) continue;
+            double surfD = ez_[J] + dzX_[J] * G + dzY_[J] * X +
+                           ((q2 < 1.0) ? std::sqrt((1.0 - q2) * dzVar_[J]) : 0.0);
+            double occ = smooth(surfD - z, -zHalfBand, zHalfBand) * edgeCov;
+            if (occ > maxOcc) {
+                maxOcc = occ;
+                if (maxOcc >= 0.999) return 1.0;
+            }
+        }
+        return maxOcc;
+    }
+
     void drawShadow(Canvas2D& ctx, const CatPose& Q, bool hi) {
         double F = clamp(Q.shadow.alpha, 0.0, 1.0) * 0.16;
         if (F <= 0.002) return;
@@ -1682,85 +1707,6 @@ private:
         ctx.fill();
     }
 
-    // Classic Calico "八字开脸" 3D spherical-cap head mesh:
-    // Left hemisphere (lon >= 0) = warm orange seamlessly joining the orange left ear;
-    // Right hemisphere (lon < 0) = ink-charcoal seamlessly joining the black right ear.
-    // Clamps horizon-crossing vertices directly onto the silhouette rim (dot(v, head.q) == 0)
-    // and never under-paints orange beneath the black ear, eliminating orange ear-base fringes,
-    // disconnected floating ovals, and black-ball face occlusion from all 360 degrees!
-    static void drawCalicoHead(Canvas2D& ctx, const EllipsoidFrame& head, RGBA colWhite, RGBA colOrange, RGBA colBlack) {
-        fillEllipsoidOutline(ctx, head, colWhite, 36);
-        constexpr int slices = 48, rows = 10;
-        auto sphere = [](double lon, double lat) -> Vec3 {
-            return {std::sin(lon) * std::cos(lat), std::sin(lat), std::cos(lon) * std::cos(lat)};
-        };
-        static const auto cap = [sphere]() {
-            std::array<std::array<Vec3, rows + 1>, slices + 1> mesh{};
-            for (int i = 0; i <= slices; ++i) {
-                double lon = TAU * i / slices - PI;
-                double a = std::abs(lon);
-                // Crisp open white "八字" forehead blaze at lon=0, staying well above both eyes (|lon|≈0.48)
-                // and keeping cheeks/jaw bright creamy-white (|lon|≈1.0..1.7), while seamlessly
-                // enveloping both ear bases and the back of the skull.
-                double edge = 0.33
-                            + 0.68 * std::exp(-a * a / (0.58 * 0.58))
-                            - 0.42 * smooth(a, 1.85, 2.75)
-                            + 0.025 * std::sin(2.0 * lon);
-                for (int j = 0; j <= rows; ++j)
-                    mesh[i][j] = sphere(lon, mix(edge, PI / 2.0, static_cast<double>(j) / rows));
-            }
-            return mesh;
-        }();
-
-        auto projectCapVert = [&](const Vec3& v, double sc) -> std::pair<double, double> {
-            double d = dot(v, head.q);
-            Vec3 p = (d < 0.0) ? nrm(add(v, head.q, -d), v) : v;
-            return head.at(p.x * sc, p.y * sc, p.z * sc);
-        };
-
-        auto paintHalf = [&](RGBA col, bool blackHalf) {
-            ctx.setFillStyle(col);
-            ctx.beginPath();
-            for (int i = 0; i < slices; ++i) {
-                // slices/2 = 24 is exact lon = 0.0; slices 0..23 are lon in [-PI, 0) (black right side),
-                // slices 24..47 are lon in [0, +PI) (orange left side).
-                // Extend the orange pass by 1 boundary slice at lon=0 & lon=-PI (under black) so the
-                // crown dividing seam has ZERO 0.5px anti-alias gap while never bleeding onto the black ear!
-                bool isBlackSlice = (i < slices / 2);
-                if (blackHalf) {
-                    if (!isBlackSlice) continue;
-                } else {
-                    if (isBlackSlice && i != 0 && i != slices / 2 - 1) continue;
-                }
-                int first = rows, last = 0;
-                for (int j = 0; j < rows; ++j) {
-                    double dMax = std::max(std::max(dot(cap[i][j], head.q), dot(cap[i + 1][j], head.q)),
-                                           std::max(dot(cap[i][j + 1], head.q), dot(cap[i + 1][j + 1], head.q)));
-                    if (dMax <= 0.0) continue;
-                    first = std::min(first, j);
-                    last = j + 1;
-                }
-                if (first >= last) continue;
-                for (int j = first; j <= last; ++j) {
-                    double sc = (j > 0) ? 1.02 : 1.0;
-                    auto [x, y] = projectCapVert(cap[i][j], sc);
-                    if (j == first) ctx.moveTo(x, y);
-                    else ctx.lineTo(x, y);
-                }
-                for (int j = last; j >= first; --j) {
-                    double sc = (j > 0) ? 1.02 : 1.0;
-                    auto [x, y] = projectCapVert(cap[i + 1][j], sc);
-                    ctx.lineTo(x, y);
-                }
-                ctx.closePath();
-            }
-            ctx.fill();
-        };
-
-        paintHalf(colOrange, false);
-        paintHalf(colBlack, true);
-    }
-
     // Calico and Jianzhou share the same depth ordering and white socks.
     void drawPatchedCoat(Canvas2D& ctx, const SolvedRig& rig, const CoatPalette& pal, bool hi) {
         const RGBA colOrange = RGBA::fromHex(0xEE8E35); // Exact ginger orange matching ORANGE_PAL
@@ -1792,7 +1738,7 @@ private:
             {rig.hz.x * (SKULL[2] * 1.08), rig.hz.y * (SKULL[2] * 1.08), rig.hz.z * (SKULL[2] * 1.08)}
         );
 
-        // Paint each ear cleanly using its smooth capsule-hull SDF contour (Jianzhou uses shared brown so skull union is fine)
+        // Paint each ear cleanly using its smooth capsule-hull SDF contour
         auto paintEarPatch = [&](int earPart, RGBA col) {
             int box[4];
             partBox(earPart, box);
@@ -1802,63 +1748,52 @@ private:
             ctx.fill();
         };
 
-        // Paint ONLY the pure ear silhouette (without the skull union in partSDF_[PART_EARL/R]) so one
-        // colored ear NEVER overwrites the opposite ear or leaves orange/black skull halos around it!
-        auto paintPureEar = [&](int earPart, RGBA col) {
-            int step = hi ? 1 : 2;
-            ctx.setFillStyle(col);
-            ctx.beginPath();
-            for (const auto& pr : parts_) {
-                if (pr.part != earPart || pr.rim != 3) continue;
-                int last = std::max(pr.b, pr.a + 1);
-                for (int r = pr.a; r < last; ++r) {
-                    int n = std::min(r + 1, pr.b);
-                    int rOff = r * L_ANG, nOff = n * L_ANG;
-                    bool firstPt = true;
-                    for (int e = 0; e < L_ANG; e += step) {
-                        int pick = (supD_[rOff + e] >= supD_[nOff + e]) ? (rOff + e) : (nOff + e);
-                        double px = supX_[pick] + 1.15 * cosTbl_[e];
-                        double py = supY_[pick] + 1.15 * sinTbl_[e];
-                        if (firstPt) { ctx.moveTo(px, py); firstPt = false; }
-                        else ctx.lineTo(px, py);
-                    }
-                    ctx.closePath();
-                }
-            }
-            ctx.fill();
-        };
-
-        // Per-sample surface-depth-tested tail bands, split cleanly against headEF.depth so curled
-        // sleeping tails NEVER flicker with breathing, NEVER get cut in half by white curled paws,
-        // and NEVER disconnect at the rump junction (Issue #9).
+        // Per-sample C1-smooth surface-depth-tested tail bands, split cleanly against the skull's real
+        // front surface so curled sleeping tails NEVER chop/pop with breathing, NEVER disconnect at
+        // the rump junction, and tuck smoothly behind the chin/body from all 360 degrees (Issue #9, #18).
         auto paintTailPatches = [&](bool onlyFrontOfHead, bool checkHeadSplit) {
+            constexpr int kAllMask     = (1 << 9) - 1;
+            constexpr int kTailBit     = (1 << PART_TAIL);
+            constexpr int kHeadMask    = (1 << PART_SKULL) | (1 << PART_EARL) | (1 << PART_EARR);
+            constexpr int kBodyLegMask = kAllMask & ~(kTailBit | kHeadMask);
+            constexpr int kNonTailMask = kAllMask & ~kTailBit;
+
             auto sampleTail = [&](double u) -> Vec3 {
                 double cu = clamp(u, 0.0, static_cast<double>(TAIL_N));
                 int idx = std::min(TAIL_N - 1, static_cast<int>(std::floor(cu)));
                 return lerpV(rig.tail[idx], rig.tail[idx + 1], cu - idx);
             };
-            auto tailVisibleAt = [&](double u, Proj2& outP, double& outR) -> bool {
+            // Returns C1-continuous visibility weight in [0, 1] with zero silhouette-rim cliff.
+            auto tailVisAt = [&](double u, Proj2& outP, double& outR) -> double {
                 outP = project(sampleTail(u));
                 outR = SolvedRig::tailR(u);
-                if (checkHeadSplit) {
-                    bool isFront = (outP.depth > headEF.depth);
-                    if (isFront != onlyFrontOfHead) return false;
-                }
-                // Compare the tail's front-facing SURFACE depth (center + radius) against occluders' surface depth
-                // so a curled tail hugging the belly/rump is never falsely clipped by its own radius deficit!
-                double otherD = depthAt(outP.x, outP.y, 1 << PART_TAIL);
                 double tol = (u < 2.5) ? (outR + 3.2) : (outR + 2.2);
-                return otherD <= outP.depth + tol;
+                if (!checkHeadSplit) {
+                    return 1.0 - occlusionAt(outP.x, outP.y, outP.depth + tol, kNonTailMask, 2.6);
+                }
+                double bodyVis = 1.0 - occlusionAt(outP.x, outP.y, outP.depth + tol, kBodyLegMask, 2.6);
+                if (bodyVis <= 0.02) return 0.0;
+
+                if (!onlyFrontOfHead) {
+                    // Behind-head pass: draw full tail over body/legs; paintHeadAndEars() then masks
+                    // any portion tucked behind the chin/skull with sub-pixel smoothness.
+                    return bodyVis;
+                }
+                // In-front-of-head pass: C1-smooth against real skull surface AND headEF depth.
+                double headVis = 1.0 - occlusionAt(outP.x, outP.y, outP.depth + outR + 0.6, kHeadMask, 2.2);
+                double rimVis  = smooth((outP.depth + outR * 0.5) - headEF.depth, -1.5, 2.5);
+                return bodyVis * headVis * rimVis;
             };
             auto paintTailSpan = [&](double uStart, double uEnd, RGBA col, double padR = 1.55) {
                 ctx.setFillStyle(col);
                 ctx.beginPath();
-                int steps = std::max(1, static_cast<int>(std::ceil((uEnd - uStart) * 4.0)));
+                int steps = std::max(1, static_cast<int>(std::ceil((uEnd - uStart) * 8.0)));
                 for (int s = 0; s <= steps; ++s) {
                     double u = mix(uStart, uEnd, static_cast<double>(s) / steps);
                     Proj2 p0; double rBase = 0.0;
-                    if (!tailVisibleAt(u, p0, rBase)) continue;
-                    double r0 = rBase + padR;
+                    double vis = tailVisAt(u, p0, rBase);
+                    if (vis <= 0.02) continue;
+                    double r0 = (rBase + padR) * vis;
                     ctx.moveTo(p0.x + r0, p0.y);
                     ctx.arc(p0.x, p0.y, r0, 0.0, TAU);
                 }
@@ -1873,7 +1808,8 @@ private:
                 ctx.beginPath();
                 for (double m : {1.4, 3.2, 5.0, 6.8, 8.6, 10.2}) {
                     Proj2 pc; double rBase = 0.0;
-                    if (!tailVisibleAt(m, pc, rBase)) continue;
+                    double ringVis = tailVisAt(m, pc, rBase);
+                    if (ringVis <= 0.05) continue;
                     Vec3 pt3 = sampleTail(m);
                     Vec3 tan3 = nrm(sub(sampleTail(m + 0.35), sampleTail(m - 0.35)), {0, 1, 0});
                     Vec3 refN = nrm(add(Vec3{0.0, SE, CE}, tan3, -dot({0.0, SE, CE}, tan3)), {0, 1, 0});
@@ -1883,7 +1819,7 @@ private:
                         double a = k * 1.65;
                         Vec3 n = add(add({}, refN, std::cos(a)), sideN, std::sin(a));
                         return {add(pt3, n, rad), n, tan3};
-                    }, 1.05, 10, rBase + 2.8, false);
+                    }, 1.05 * ringVis, 10, rBase + 2.8, false);
                 }
                 ctx.fill();
                 // Dark tail tip cap
@@ -1917,40 +1853,57 @@ private:
             fillEllipsoidCap(ctx, bodyEF, {-0.80, 0.38, -0.46}, 0.74, colBlack);
         };
 
-        // Re-paint white lower socks & paws using per-point depth testing so rear legs never cut ugly holes
-        // into the torso's calico/tabby rump patches or slice across curled sleeping tails (Issue #8, #9).
-        auto paintCloserWhiteLegs = [&](double refDepth, bool frontPawsOverHead) {
+        // Re-paint white lower socks & paws using C1-smooth occlusion testing against ONLY the
+        // relevant occluder (PART_BODY before tail/head, or PART_SKULL/EARS for raised front paws
+        // over the cheek). Eliminates whole-leg threshold pops, silhouette-rim jumps, sibling-leg
+        // mutual clipping, and curled-tail vs leg conflicts across all 360 degrees (Issue #8, #9, #18).
+        auto paintCloserWhiteLegs = [&](bool frontPawsOverHead) {
+            constexpr int kBodyMask    = (1 << PART_BODY);
+            constexpr int kHeadMask    = (1 << PART_SKULL) | (1 << PART_EARL) | (1 << PART_EARR);
+            constexpr int kSkipNonHead = ~kHeadMask;
+
             ctx.setFillStyle(colWhite);
             for (int idx = 0; idx < 4; ++idx) {
                 const auto& lg = rig.legs[idx];
                 if (frontPawsOverHead && !lg.front) continue;
-                Proj2 pawP = project(lg.paw);
-                Proj2 kneeP = project(lg.knee);
-                if (std::max(pawP.depth, kneeP.depth) <= refDepth + 1.5) continue;
-                int legMask = (1 << (idx + 1));
-                double zTol = frontPawsOverHead ? 0.5 : 2.0;
                 Vec3 aA = lerpV(lg.hip, lg.front ? rig.chest : rig.pelvis, 0.22);
                 Vec3 midK{lg.knee.x * 1.7 - (lg.hip.x + lg.paw.x) * 0.35,
                           lg.knee.y * 1.7 - (lg.hip.y + lg.paw.y) * 0.35,
                           lg.knee.z * 1.7 - (lg.hip.z + lg.paw.z) * 0.35};
                 // Front legs keep crisp lower-forearm socks; rear legs stay neatly on lower ankle & paw
                 // so hip/rump orange & black saddle markings remain smooth and continuous from 360 deg.
-                int sStart = lg.front ? 3 : 4;
+                double tStart = lg.front ? 0.50 : (4.0 / 6.0);
                 double r0 = lg.front ? 6.2 : 6.0;
                 double r1 = lg.front ? 5.6 : 5.4;
+
+                auto legVis = [&](const Proj2& pt) -> double {
+                    if (!frontPawsOverHead) {
+                        return 1.0 - occlusionAt(pt.x, pt.y, pt.depth + 2.0, kBodyMask, 2.5);
+                    }
+                    // Second pass over head: only activate where the raised front paw actually overlaps
+                    // and sits closer than the skull/ears (e.g., GroomPaw / PawSwat), never touching cheeks in Sleep.
+                    double headD = depthAt(pt.x, pt.y, kSkipNonHead);
+                    if (headD <= -1e8) return 0.0;
+                    return 1.0 - occlusionAt(pt.x, pt.y, pt.depth + 0.5, kHeadMask, 2.0);
+                };
+
                 ctx.beginPath();
-                for (int s = sStart; s <= 6; ++s) {
-                    double t = static_cast<double>(s) / 6.0;
+                constexpr int kSteps = 10;
+                for (int s = 0; s <= kSteps; ++s) {
+                    double t = mix(tStart, 1.0, static_cast<double>(s) / kSteps);
                     Proj2 pt = project(bez(aA, midK, lg.paw, t));
-                    if (depthAt(pt.x, pt.y, legMask) > pt.depth + zTol) continue;
-                    double rad = (1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0;
+                    double vis = legVis(pt);
+                    if (vis <= 0.02) continue;
+                    double rad = ((1 - t) * (1 - t) * r0 + 2 * t * (1 - t) * r1 + t * t * 5.0) * vis;
                     ctx.moveTo(pt.x + rad, pt.y);
                     ctx.arc(pt.x, pt.y, rad, 0.0, TAU);
                 }
                 Proj2 fp = project(lg.foot);
-                if (depthAt(fp.x, fp.y, legMask) <= fp.depth + zTol) {
-                    ctx.moveTo(fp.x + 5.5, fp.y);
-                    ctx.arc(fp.x, fp.y, 5.5, 0.0, TAU);
+                double fVis = legVis(fp);
+                if (fVis > 0.02) {
+                    double fRad = 5.5 * fVis;
+                    ctx.moveTo(fp.x + fRad, fp.y);
+                    ctx.arc(fp.x, fp.y, fRad, 0.0, TAU);
                 }
                 ctx.fill();
             }
@@ -1970,18 +1923,24 @@ private:
             double earLDepth = project(rig.earLTip).depth;
             double earRDepth = project(rig.earRTip).depth;
             bool leftCloser = (earLDepth >= earRDepth);
-            // 1.065x skull frame (paired with 1.02x cap) seals the ear-melt seam cleanly without swallowing far ears
-            EllipsoidFrame calHeadEF = makeEllipsoidFrame(
+            // Far ear then closer ear (smooth SDF contours)
+            paintEarPatch(leftCloser ? PART_EARR : PART_EARL, leftCloser ? colBlack : colOrange);
+            paintEarPatch(leftCloser ? PART_EARL : PART_EARR, leftCloser ? colOrange : colBlack);
+            // Clean creamy-white skull base ("开脸" white muzzle, cheeks, chin & center blaze)
+            fillEllipsoidOutline(ctx, headEF, colWhite, 36);
+            // Slightly expanded cap frame (1.035x) eliminates the 0.5px alpha seam at the ear-skull junction
+            EllipsoidFrame headCapEF = makeEllipsoidFrame(
                 rig.head,
-                {rig.hx.x * (SKULL[0] * 1.065), rig.hx.y * (SKULL[0] * 1.065), rig.hx.z * (SKULL[0] * 1.065)},
-                {rig.hy.x * (SKULL[1] * 1.065), rig.hy.y * (SKULL[1] * 1.065), rig.hy.z * (SKULL[1] * 1.065)},
-                {rig.hz.x * (SKULL[2] * 1.065), rig.hz.y * (SKULL[2] * 1.065), rig.hz.z * (SKULL[2] * 1.065)}
+                {rig.hx.x * (SKULL[0] * 1.115), rig.hx.y * (SKULL[0] * 1.115), rig.hx.z * (SKULL[0] * 1.115)},
+                {rig.hy.x * (SKULL[1] * 1.115), rig.hy.y * (SKULL[1] * 1.115), rig.hy.z * (SKULL[1] * 1.115)},
+                {rig.hz.x * (SKULL[2] * 1.115), rig.hz.y * (SKULL[2] * 1.115), rig.hz.z * (SKULL[2] * 1.115)}
             );
-            // Pure ear silhouettes (far ear first, closer ear second) — zero cross-ear skull overwrite!
-            paintPureEar(leftCloser ? PART_EARR : PART_EARL, leftCloser ? colBlack : colOrange);
-            paintPureEar(leftCloser ? PART_EARL : PART_EARR, leftCloser ? colOrange : colBlack);
-            // Seamless 3D spherical-cap "八字开脸" calico skull & bangs (zero floating circles or ear gaps!)
-            drawCalicoHead(ctx, calHeadEF, colWhite, colOrange, colBlack);
+            // Left upper forehead / temple patch in warm orange (#EE8E35), joining orange left ear
+            fillEllipsoidCap(ctx, headCapEF, {0.72, 0.72, 0.24}, 0.56, colOrange);
+            // Right upper crown / temple patch in warm charcoal-black (#231F1E), joining black right ear
+            fillEllipsoidCap(ctx, headCapEF, {-0.72, 0.70, 0.18}, 0.58, colBlack);
+            // Warm orange accent on back-left of skull (keeps rear view cute & balanced!)
+            fillEllipsoidCap(ctx, headCapEF, {0.38, 0.44, -0.82}, 0.70, colOrange);
         };
 
         // Strict depth-ordered painter's pass (eliminates curled sleeping-tail flicker & paw-cut holes!):
@@ -1992,15 +1951,15 @@ private:
         if (!headInFrontOfBody) {
             paintHeadAndEars();
             paintBodyPatches();
-            paintCloserWhiteLegs(bodyEF.depth, false);
+            paintCloserWhiteLegs(false);
             paintTailPatches(false, false); // all surface-visible tail segments over back-facing body/legs
         } else {
             paintBodyPatches();
-            paintCloserWhiteLegs(bodyEF.depth, false);
-            paintTailPatches(false, true);  // tail segments visible over body/legs, behind head
+            paintCloserWhiteLegs(false);
+            paintTailPatches(false, true);  // tail segments visible over body/legs, smoothly masked by head
             paintHeadAndEars();
-            paintTailPatches(true, true);   // tail segments truly closer than head
-            paintCloserWhiteLegs(headEF.depth + 4.0, true); // raised front paws over cheek (e.g. GroomPaw/PawSwat)
+            paintTailPatches(true, true);   // tail segments genuinely closer than skull surface
+            paintCloserWhiteLegs(true);     // raised front paws over cheek (e.g. GroomPaw/PawSwat)
         }
     }
 

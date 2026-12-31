@@ -12,15 +12,20 @@
 #include "../src/cat_controller.h"
 #include "../src/yarn.h"
 #include "../src/laser.h"
+#include "../src/hotkey.h"
 
 #include "mac_sprite.h"
 #include "mac_cursor.h"
 #include "mac_system.h"
+#include "mac_hotkey.h"
 #include "mac_menu.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -157,6 +162,8 @@ struct MacApp {
     int pawNextIdx = 0;
     catmac::MacCursorManager cursorMgr;
     catmac::MacTrayMenu trayMenu;
+    catmac::MacGlobalHotkey globalHotkey;
+    catmac::MacHotkeyRecorder hotkeyRecorder;
     cat::CatRig rig;
     std::unique_ptr<cat::CatController> ctrl;
     cat::YarnBall yarn;
@@ -201,6 +208,10 @@ struct MacApp {
     bool showPawPads = true;    // default ON; toggleable in Settings
     bool showPawprints = false; // default OFF; toggleable in Settings
     bool fadeOnTextSelect = true;
+    bool pauseHotkeyEnabled = false; // default OFF; user opts in under Behavior & Follow
+    bool pauseHotkeyActive = false;
+    cat::HotkeySpec pauseHotkey = cat::kDefaultPauseHotkey;
+    bool hotkeyRecording = false;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
@@ -353,27 +364,60 @@ struct MacApp {
         }
         int sp = 0; if (f >> sp && (sp == 0 || sp == 1)) showPawprints = (sp != 0);
         int pp = 1; if (f >> pp && (pp == 0 || pp == 1)) showPawPads = (pp != 0);
+        long long hkRaw = 0;
+        if (f >> hkRaw) {
+            cat::parseStoredHotkey(hkRaw, pauseHotkeyEnabled, pauseHotkey, true);
+        } else {
+            pauseHotkeyEnabled = false;
+            pauseHotkey = cat::kDefaultPauseHotkey;
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
 
     bool savePrefsToFile(const std::string& path) const {
-        std::ofstream f(path, std::ios::trunc);
-        if (!f) return false;
-        f << coatNameStr() << "\n"
-          << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
-          << (autoPauseFullscreen ? 1 : 0) << "\n"
-          << static_cast<int>(yarnMode) << "\n"
-          << (hideFromCapture ? 1 : 0) << "\n"
-          << (funAnimations ? 1 : 0) << "\n"
-          << (fadeOnTextSelect ? 1 : 0) << "\n"
-          << static_cast<int>(langMode) << "\n"
-          << opacityPct << "\n"
-          << static_cast<int>(followSpeed) << "\n"
-          << (showPawprints ? 1 : 0) << "\n"
-          << (showPawPads ? 1 : 0) << "\n";
-        f.flush();
-        return f.good();
+        std::string data = std::string(coatNameStr()) + "\n" +
+            std::to_string(sizeVal) + "\n" + std::to_string(fpsCap) + "\n" +
+            std::to_string(static_cast<int>(cursorStyle)) + "\n" +
+            (autoPauseFullscreen ? "1\n" : "0\n") +
+            std::to_string(static_cast<int>(yarnMode)) + "\n" +
+            (hideFromCapture ? "1\n" : "0\n") +
+            (funAnimations ? "1\n" : "0\n") +
+            (fadeOnTextSelect ? "1\n" : "0\n") +
+            std::to_string(static_cast<int>(langMode)) + "\n" +
+            std::to_string(opacityPct) + "\n" +
+            std::to_string(static_cast<int>(followSpeed)) + "\n" +
+            (showPawprints ? "1\n" : "0\n") +
+            (showPawPads ? "1\n" : "0\n") +
+            std::to_string(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, true)) + "\n";
+
+        // Atomic write via sibling .tmp + fsync + rename so power loss / read-only dir never truncates prefs.
+        std::string tmpPath = path + ".tmp";
+        int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return false;
+        size_t off = 0;
+        bool ok = true;
+        while (off < data.size()) {
+            ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            if (n == 0) { ok = false; break; }
+            off += static_cast<size_t>(n);
+        }
+        if (ok && ::fsync(fd) != 0) ok = false;
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            ::unlink(tmpPath.c_str());
+            return false;
+        }
+        if (::rename(tmpPath.c_str(), path.c_str()) != 0) {
+            ::unlink(tmpPath.c_str());
+            return false;
+        }
+        return true;
     }
 
     bool loadPrefsFromDefaults() {
@@ -417,6 +461,13 @@ struct MacApp {
                 showPawprints = [ud boolForKey:@"CatCursor.ShowPawprints"];
             if ([ud objectForKey:@"CatCursor.ShowPawPads"])
                 showPawPads = [ud boolForKey:@"CatCursor.ShowPawPads"];
+            if ([ud objectForKey:@"CatCursor.PauseHotkey"]) {
+                long long hkRaw = static_cast<long long>([ud integerForKey:@"CatCursor.PauseHotkey"]);
+                cat::parseStoredHotkey(hkRaw, pauseHotkeyEnabled, pauseHotkey, true);
+            } else {
+                pauseHotkeyEnabled = false;
+                pauseHotkey = cat::kDefaultPauseHotkey;
+            }
             catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
             return true;
         }
@@ -440,6 +491,8 @@ struct MacApp {
             [ud setInteger:static_cast<NSInteger>(followSpeed) forKey:@"CatCursor.FollowSpeed"];
             [ud setBool:showPawprints forKey:@"CatCursor.ShowPawprints"];
             [ud setBool:showPawPads forKey:@"CatCursor.ShowPawPads"];
+            [ud setInteger:static_cast<NSInteger>(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, true))
+                    forKey:@"CatCursor.PauseHotkey"];
             [ud synchronize];
         }
     }
@@ -461,10 +514,13 @@ struct MacApp {
         catWin.setExcludeFromCapture(hideFromCapture);
         yarnWin.setExcludeFromCapture(hideFromCapture);
         cursorMgr.setExcludeFromCapture(hideFromCapture);
+        hotkeyRecorder.setExcludeFromCapture(hideFromCapture);
         for (auto& s : pawPool) {
             if (s.win.panel()) s.win.setExcludeFromCapture(hideFromCapture);
         }
     }
+
+    bool uiOverlayOpen() const { return menuOpen || hotkeyRecording; }
 
     bool hasActivePawprints() const {
         for (const auto& s : pawPool) if (s.active) return true;
@@ -904,7 +960,7 @@ struct MacApp {
         MouseEventItem ev{};
         bool woke = false;
         while (mouseRing.pop(ev)) {
-            if (suspended || closing || menuOpen) continue;
+            if (suspended || closing || uiOverlayOpen()) continue;
             woke = true;
             updateMonitorFor(ev.cgX, ev.cgY);
             double dipX = ev.cgX - monRect.left;
@@ -962,7 +1018,7 @@ struct MacApp {
             if (leftBtnDown && !prevLeftBtnDown) {
                 prevLeftBtnDown = true;
                 cursorMgr.onMouseClick(now);
-                if (!hasOrigin && !menuOpen) {
+                if (!hasOrigin && !uiOverlayOpen()) {
                     onLeftButtonDown(cgX, cgY, now, false);
                 }
             } else if (!leftBtnDown && prevLeftBtnDown) {
@@ -971,7 +1027,7 @@ struct MacApp {
             }
 
             bool rightDown = catmac::isRightMouseButtonDown();
-            if (rightDown && !prevRightBtnDown && (now - lastHookClickMs > 80.0) && !menuOpen) {
+            if (rightDown && !prevRightBtnDown && (now - lastHookClickMs > 80.0) && !uiOverlayOpen()) {
                 updateMonitorFor(cgX, cgY);
                 double dipX = cgX - monRect.left, dipY = cgY - monRect.top;
                 ensureController(dipX, dipY, now);
@@ -981,7 +1037,7 @@ struct MacApp {
             prevRightBtnDown = rightDown;
 
             bool midDown = catmac::isMiddleMouseButtonDown();
-            if (midDown && !prevMiddleBtnDown && (now - lastHookClickMs > 80.0) && !menuOpen) {
+            if (midDown && !prevMiddleBtnDown && (now - lastHookClickMs > 80.0) && !uiOverlayOpen()) {
                 updateMonitorFor(cgX, cgY);
                 double dipX = cgX - monRect.left, dipY = cgY - monRect.top;
                 ensureController(dipX, dipY, now);
@@ -1378,7 +1434,7 @@ struct MacApp {
 
         [CATransaction commit];
 
-        if (now - lastTopmostMs > 2500.0 && !menuOpen) {
+        if (now - lastTopmostMs > 2500.0 && !uiOverlayOpen()) {
             lastTopmostMs = now;
             reassertTopmost();
         }
@@ -1391,7 +1447,7 @@ struct MacApp {
     }
 
     void reassertTopmost() {
-        if (suspended || closing || menuOpen) return;
+        if (suspended || closing || uiOverlayOpen()) return;
         if (!activeIme.visible) {
             if (yarnActive && yarnWin.visible()) {
                 auto& frontWin = (yarnZState == 2) ? yarnWin : catWin;
@@ -1503,6 +1559,9 @@ struct MacApp {
         st.autoStart = catmac::isAutoStartEnabled();
         st.userPaused = userPaused;
         st.autoPaused = autoPaused;
+        st.pauseHotkeyEnabled = pauseHotkeyEnabled;
+        st.pauseHotkeyActive = pauseHotkeyActive;
+        st.pauseHotkey = pauseHotkey;
         st.eventTapActive = eventTapRunning;
         st.liveFps = lastLiveFps;
         st.worstMs = lastLiveWorstMs;
@@ -1616,6 +1675,22 @@ struct MacApp {
             case catmac::CMD_CHECK_UPDATES:
                 triggerUpdateCheck();
                 break;
+            case catmac::CMD_OPEN_REPO:
+                openRepoPage();
+                break;
+            case catmac::CMD_HOTKEY_TOGGLE:
+                togglePauseHotkey();
+                break;
+            case catmac::CMD_HOTKEY_EDIT: {
+                MacApp* appPtr = this;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (appPtr && !appPtr->closing) appPtr->beginHotkeyRecording();
+                });
+                break;
+            }
+            case catmac::CMD_HOTKEY_RESET:
+                resetPauseHotkeyToDefault();
+                break;
             case catmac::CMD_TOGGLE:
                 togglePause();
                 break;
@@ -1627,6 +1702,130 @@ struct MacApp {
             double now = catmac::nowMs();
             renderFrame(now);
             armNextTimer(now);
+        }
+    }
+
+    void openRepoPage() {
+        if (selfTest || closing) return;
+        NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:cat::kRepoUrl]];
+        if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+
+    void syncPauseHotkeyRegistration() {
+        if (selfTest || closing) return;
+        if (!pauseHotkeyEnabled) {
+            globalHotkey.unregister();
+            pauseHotkeyActive = false;
+            return;
+        }
+        pauseHotkeyActive = globalHotkey.registerHotkey(pauseHotkey);
+    }
+
+    void showHotkeyTakenAlert(const cat::HotkeySpec& hk, bool offerCustomize) {
+        if (selfTest || closing) return;
+        MacApp* appPtr = this;
+        std::string disp = cat::formatHotkeyUtf8(hk, true);
+        BOOL en = useEnglish() ? YES : NO;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!appPtr || appPtr->closing) return;
+            appPtr->cursorMgr.setMenuSuspended(true);
+            [NSApp activateIgnoringOtherApps:YES];
+            NSAlert* alert = [[NSAlert alloc] init];
+            alert.alertStyle = NSAlertStyleWarning;
+            NSString* nsDisp = [NSString stringWithUTF8String:disp.c_str()] ?: @"⌥Q";
+            alert.messageText = en ? @"Shortcut Already in Use" : @"全局快捷键已被占用";
+            alert.informativeText = en
+                ? [NSString stringWithFormat:@"%@ is currently used by the system or another app. Choose another shortcut under Pause Shortcut.", nsDisp]
+                : [NSString stringWithFormat:@"快捷键 %@ 已被系统或其他应用占用，可在「暂停快捷键」中自定义其他组合。", nsDisp];
+            bool openRec = false;
+            if (offerCustomize) {
+                [alert addButtonWithTitle:en ? @"Customize Shortcut…" : @"自定义快捷键…"];
+                [alert addButtonWithTitle:en ? @"Close" : @"关闭"];
+                openRec = ([alert runModal] == NSAlertFirstButtonReturn);
+            } else {
+                [alert addButtonWithTitle:en ? @"OK" : @"好"];
+                [alert runModal];
+            }
+            appPtr->cursorMgr.setMenuSuspended(appPtr->menuOpen || appPtr->hotkeyRecording);
+            if (openRec && !appPtr->closing) {
+                appPtr->beginHotkeyRecording();
+            }
+        });
+    }
+
+    void togglePauseHotkey() {
+        if (selfTest || closing) return;
+        if (pauseHotkeyEnabled) {
+            pauseHotkeyEnabled = false;
+            globalHotkey.unregister();
+            pauseHotkeyActive = false;
+            savePrefs();
+            return;
+        }
+        if (globalHotkey.registerHotkey(pauseHotkey)) {
+            pauseHotkeyEnabled = true;
+            pauseHotkeyActive = true;
+            savePrefs();
+        } else {
+            pauseHotkeyEnabled = false;
+            pauseHotkeyActive = false;
+            savePrefs();
+            showHotkeyTakenAlert(pauseHotkey, true);
+        }
+    }
+
+    void beginHotkeyRecording() {
+        if (selfTest || closing) return;
+        if (hasOrigin || dragging || yarnActive) {
+            hasOrigin = false;
+            dragSeenHwDown = false;
+            dragFromHook = false;
+            cancelYarnImmediately();
+        }
+        hotkeyRecording = true;
+        globalHotkey.unregister();
+        pauseHotkeyActive = false;
+        cursorMgr.setMenuSuspended(true);
+        std::string curDisp = cat::formatHotkeyUtf8(pauseHotkey, true);
+        hotkeyRecorder.open(
+            useEnglish(),
+            curDisp,
+            pauseHotkeyEnabled,
+            hideFromCapture,
+            [this](const cat::HotkeySpec& hk) -> std::string {
+                if (!globalHotkey.registerHotkey(hk)) {
+                    std::string disp = cat::formatHotkeyUtf8(hk, true);
+                    return useEnglish()
+                        ? ("Shortcut " + disp + " is already in use; try another.")
+                        : ("快捷键 " + disp + " 已被占用，请换其他组合");
+                }
+                pauseHotkey = hk;
+                pauseHotkeyEnabled = true;
+                pauseHotkeyActive = true;
+                hotkeyRecording = false;
+                savePrefs();
+                cursorMgr.setMenuSuspended(menuOpen);
+                return {};
+            },
+            [this]() {
+                hotkeyRecording = false;
+                syncPauseHotkeyRegistration();
+                cursorMgr.setMenuSuspended(menuOpen);
+            });
+    }
+
+    void resetPauseHotkeyToDefault() {
+        if (selfTest || closing) return;
+        pauseHotkey = cat::kDefaultPauseHotkey;
+        if (pauseHotkeyEnabled) {
+            pauseHotkeyActive = globalHotkey.registerHotkey(pauseHotkey);
+            savePrefs();
+            if (!pauseHotkeyActive) {
+                showHotkeyTakenAlert(pauseHotkey, true);
+            }
+        } else {
+            pauseHotkeyActive = false;
+            savePrefs();
         }
     }
 
@@ -1830,6 +2029,8 @@ struct MacApp {
             fsTimer = nullptr;
         }
         uninstallInputHooks();
+        hotkeyRecorder.close(false);
+        globalHotkey.destroy();
         cursorMgr.shutdown();
         trayMenu.destroy();
         clearPawprints(true);
@@ -2371,7 +2572,8 @@ int runSelfTest() {
         tmpApp.showPawprints = true;
         tmpApp.showPawPads = false;
         std::string tmpPref = "/tmp/catcursor_mac_selftest_prefs.txt";
-        check(tmpApp.savePrefsToFile(tmpPref), "Preferences save to file");
+        check(tmpApp.savePrefsToFile(tmpPref) && (::access((tmpPref + ".tmp").c_str(), F_OK) != 0),
+              "Preferences atomic save to file (no leftover .tmp)");
         MacApp loaded;
         check(loaded.loadPrefsFromFile(tmpPref) &&
               loaded.coat == cat::CatCoat::Jianzhou &&
@@ -2443,6 +2645,209 @@ int runSelfTest() {
             const auto& settled = topCtrl.update(0.016, t + 16.0);
             bool avoidedButtCover = (std::fabs(std::sin(settled.pose.root.yaw)) > 0.45);
             check(avoidedButtCover, "Top-edge rest yaw parks beside cursor instead of facing straight North");
+        }
+
+        // 10) Settings submenu exposes both Check for Updates and GitHub Repository (Issue #24),
+        //     and Behavior & Follow exposes Global Pause Shortcut toggle/edit/reset + right-aligned menu glyph
+        {
+            catmac::TrayMenuState st{};
+            st.isEnglish = false;
+            st.pauseHotkeyEnabled = false;
+            st.pauseHotkeyActive = false;
+            st.pauseHotkey = cat::kDefaultPauseHotkey;
+            std::function<catmac::TrayMenuState()> getter = [&]() { return st; };
+            CatTrayMenuDelegate* del = [[CatTrayMenuDelegate alloc] init];
+            del.stateGetter = &getter;
+            NSMenu* testMenu = [[NSMenu alloc] initWithTitle:@"Test"];
+            [del menuNeedsUpdate:testMenu];
+            bool foundUpdates = false, foundRepo = false;
+            bool foundHkToggle = false, foundHkEdit = false, foundHkReset = false;
+            bool hkInsidePauseShortcutSub = false;
+            bool pauseHasGlyphOff = false;
+            for (NSMenuItem* top in testMenu.itemArray) {
+                if (top.tag == catmac::CMD_TOGGLE) {
+                    pauseHasGlyphOff = (top.keyEquivalent.length > 0);
+                }
+                if (!top.submenu) continue;
+                bool isPauseShortcut = [top.title isEqualToString:@"暂停快捷键"] || [top.title isEqualToString:@"Pause Shortcut"];
+                for (NSMenuItem* sub in top.submenu.itemArray) {
+                    if (sub.tag == catmac::CMD_CHECK_UPDATES) foundUpdates = true;
+                    if (sub.tag == catmac::CMD_OPEN_REPO)     foundRepo = true;
+                    if (sub.tag == catmac::CMD_HOTKEY_TOGGLE) { foundHkToggle = true; if (isPauseShortcut) hkInsidePauseShortcutSub = true; }
+                    if (sub.tag == catmac::CMD_HOTKEY_EDIT)   foundHkEdit = true;
+                    if (sub.tag == catmac::CMD_HOTKEY_RESET)  foundHkReset = true;
+                }
+            }
+            bool repoUrlOk = (std::strncmp(cat::kRepoUrl, "https://github.com/", 19) == 0);
+            check(foundUpdates && foundRepo && repoUrlOk, "Settings submenu exposes Check for Updates & GitHub Repository URL");
+
+            st.pauseHotkeyEnabled = true;
+            st.pauseHotkeyActive = true;
+            st.pauseHotkey = {cat::kHotkeyModCtrl | cat::kHotkeyModShift, 'P'};
+            [del menuNeedsUpdate:testMenu];
+            bool pauseHasGlyphOn = false;
+            for (NSMenuItem* top in testMenu.itemArray) {
+                if (top.tag == catmac::CMD_TOGGLE) {
+                    pauseHasGlyphOn = ([top.keyEquivalent isEqualToString:@"p"] &&
+                                       top.keyEquivalentModifierMask == (NSEventModifierFlagControl | NSEventModifierFlagShift));
+                }
+            }
+            check(foundHkToggle && foundHkEdit && foundHkReset && hkInsidePauseShortcutSub && !pauseHasGlyphOff && pauseHasGlyphOn,
+                  "Pause Shortcut submenu exposes toggle/edit/reset next to Pause Cat & conditional glyph");
+        }
+
+        // 11) Global Pause Hotkey core logic, persistence (default OFF + custom key preserved when OFF), & Carbon RegisterEventHotKey
+        {
+            bool en = true;
+            cat::HotkeySpec hk{};
+            bool parseZero = cat::parseStoredHotkey(0, en, hk, true) && !en && hk == cat::kDefaultPauseHotkey;
+            cat::HotkeySpec custom{cat::kHotkeyModCtrl | cat::kHotkeyModShift, 'K'};
+            uint32_t packedOff = cat::packStoredHotkey(false, custom, true);
+            uint32_t packedOn  = cat::packStoredHotkey(true, custom, true);
+            bool enOff = true, enOn = false;
+            cat::HotkeySpec hkOff{}, hkOn{};
+            bool roundOff = cat::parseStoredHotkey(packedOff, enOff, hkOff, true) && !enOff && hkOff == custom;
+            bool roundOn  = cat::parseStoredHotkey(packedOn, enOn, hkOn, true) && enOn && hkOn == custom;
+            bool rejectInvalid = !cat::isValidHotkey({0, 'Q'}, true) &&
+                                 !cat::isValidHotkey({cat::kHotkeyModAlt, cat::kKeyEscape}, true) &&
+                                 !cat::isValidHotkey({cat::kHotkeyModCmd, 'Q'}, true) &&
+                                 !cat::isValidHotkey({cat::kHotkeyModAlt, 0x14}, true) && // CapsLock
+                                 !cat::isValidHotkey({cat::kHotkeyModAlt, 0xE5}, false) && // VK_PROCESSKEY
+                                 !cat::isValidHotkey({cat::kHotkeyModAlt, cat::kKeyF4}, false) && // Win Alt+F4
+                                 !cat::isValidHotkey({cat::kHotkeyModAlt, cat::kKeyTab}, false) && // Win Alt+Tab
+                                 !cat::isValidHotkey({cat::kHotkeyModCtrl | cat::kHotkeyModAlt, cat::kKeyDelete}, false) &&
+                                 cat::isValidHotkey({0, cat::kKeyF12}, true) &&
+                                 !cat::parseStoredHotkey(-5, en, hk, true) && !en && hk == cat::kDefaultPauseHotkey;
+            bool bijectionOk = true;
+            for (uint16_t k = 0; k <= 0xFFu; ++k) {
+                if (!cat::isSupportedHotkeyKey(k, true)) continue;
+                uint32_t kc = 0;
+                NSString* eq = nil;
+                NSEventModifierFlags mf = 0;
+                std::string lbl = cat::canonicalKeyLabelUtf8(k, true);
+                if (!catmac::canonicalToMacKeyCode(k, kc) ||
+                    catmac::macKeyCodeToCanonical(static_cast<uint16_t>(kc)) != k ||
+                    !catmac::hotkeyToMenuEquivalent({cat::kHotkeyModCtrl, k}, &eq, mf) || !eq ||
+                    lbl.rfind("Key", 0) == 0) {
+                    bijectionOk = false;
+                    break;
+                }
+            }
+            check(parseZero && roundOff && roundOn && rejectInvalid && bijectionOk &&
+                  cat::formatHotkeyUtf8(cat::kDefaultPauseHotkey, true) == "\xE2\x8C\xA5Q" &&
+                  cat::formatHotkeyUtf8(cat::kDefaultPauseHotkey, false) == "Alt+Q",
+                  "Global hotkey validation, key bijection, default-OFF packing, and Win/Mac formatting");
+
+            // Preferences 15-line round-trip: disabled + custom key preserved, plus legacy 14-line defaults to OFF
+            std::string hkPrefPath = "/tmp/catcursor_mac_selftest_hk.txt";
+            MacApp hkSave;
+            hkSave.selfTest = true;
+            hkSave.pauseHotkeyEnabled = false;
+            hkSave.pauseHotkey = custom;
+            bool savedHk = hkSave.savePrefsToFile(hkPrefPath);
+            MacApp hkLoad;
+            bool loadedHk = hkLoad.loadPrefsFromFile(hkPrefPath) &&
+                            !hkLoad.pauseHotkeyEnabled && hkLoad.pauseHotkey == custom;
+            hkSave.pauseHotkeyEnabled = true;
+            savedHk = savedHk && hkSave.savePrefsToFile(hkPrefPath);
+            MacApp hkLoadOn;
+            bool loadedHkOn = hkLoadOn.loadPrefsFromFile(hkPrefPath) &&
+                              hkLoadOn.pauseHotkeyEnabled && hkLoadOn.pauseHotkey == custom;
+            std::remove(hkPrefPath.c_str());
+            check(savedHk && loadedHk && loadedHkOn,
+                  "Preferences line-15 hotkey round-trip (preserves custom key when disabled)");
+
+            // Real zero-permission Carbon RegisterEventHotKey round-trip (uncommon combo to avoid system conflicts)
+            cat::HotkeySpec testHk{cat::kHotkeyModCtrl | cat::kHotkeyModAlt | cat::kHotkeyModShift, cat::kKeyF12};
+            catmac::MacGlobalHotkey gh1;
+            gh1.setCallback([]() {});
+            bool regOk = gh1.registerHotkey(testHk) && gh1.isRegistered();
+            gh1.unregister();
+            bool unregOk = !gh1.isRegistered();
+            gh1.destroy();
+            check(regOk && unregOk, "Carbon RegisterEventHotKey zero-permission register/unregister round-trip");
+        }
+
+        // 12) Spreadsheet & custom I-beam cursor shape classification (WPS Spreadsheets / Excel / Qt / Electron)
+        {
+            auto makeBlank = [](int s) { return std::vector<uint32_t>(static_cast<size_t>(s) * s, 0u); };
+            auto fillRect = [](std::vector<uint32_t>& px, int s, int x0, int y0, int x1, int y1, uint32_t col) {
+                for (int y = std::max(0, y0); y <= std::min(s - 1, y1); ++y)
+                    for (int x = std::max(0, x0); x <= std::min(s - 1, x1); ++x)
+                        px[static_cast<size_t>(y) * s + x] = col;
+            };
+            constexpr uint32_t kBlack = 0xFF000000u;
+            constexpr uint32_t kWhite = 0xFFFFFFFFu;
+
+            // (a) Thick white Excel/WPS '+' cross centered in 24x24
+            auto excelCross = makeBlank(24);
+            fillRect(excelCross, 24, 9, 3, 15, 21, kBlack);
+            fillRect(excelCross, 24, 3, 9, 21, 15, kBlack);
+            fillRect(excelCross, 24, 10, 4, 14, 20, kWhite);
+            fillRect(excelCross, 24, 4, 10, 20, 14, kWhite);
+            bool okExcel = cat::isTextOrSpreadsheetCursorPixels(excelCross.data(), 24, 24, 12.0, 12.0);
+
+            // (b) Thick white '+' placed in top-left (0..16) of a 32x32 Qt/Win32 cursor canvas with hotspot (8,8)
+            auto topLeftCross = makeBlank(32);
+            fillRect(topLeftCross, 32, 5, 1, 11, 15, kBlack);
+            fillRect(topLeftCross, 32, 1, 5, 15, 11, kBlack);
+            fillRect(topLeftCross, 32, 6, 2, 10, 14, kWhite);
+            fillRect(topLeftCross, 32, 2, 6, 14, 10, kWhite);
+            bool okOffsetCross = cat::isTextOrSpreadsheetCursorPixels(topLeftCross.data(), 32, 32, 8.0, 8.0);
+
+            // (c) Thin black fill-handle '+' cross (17x17 inside 24x24)
+            auto thinCross = makeBlank(24);
+            fillRect(thinCross, 24, 11, 4, 13, 20, kBlack);
+            fillRect(thinCross, 24, 4, 11, 20, 13, kBlack);
+            bool okThinCross = cat::isTextOrSpreadsheetCursorPixels(thinCross.data(), 24, 24, 12.0, 12.0);
+
+            // (d) Custom-drawn serifed I-beam (WPS/Qt style)
+            auto customIBeam = makeBlank(24);
+            fillRect(customIBeam, 24, 7, 3, 15, 4, kBlack);
+            fillRect(customIBeam, 24, 10, 3, 12, 20, kBlack);
+            fillRect(customIBeam, 24, 7, 19, 15, 20, kBlack);
+            bool okCustomBeam = cat::isTextOrSpreadsheetCursorPixels(customIBeam.data(), 24, 24, 11.0, 11.5);
+
+            // (e) Negative cases: 4-way move arrow ✥, vertical resize ↕, diagonal arrow ↖, and system arrowCursor
+            auto moveAll = makeBlank(24);
+            fillRect(moveAll, 24, 11, 2, 13, 22, kBlack);
+            fillRect(moveAll, 24, 2, 11, 22, 13, kBlack);
+            for (int k = 0; k < 5; ++k) {
+                fillRect(moveAll, 24, 12 - k, 2 + k, 12 + k, 2 + k, kBlack);
+                fillRect(moveAll, 24, 12 - k, 22 - k, 12 + k, 22 - k, kBlack);
+                fillRect(moveAll, 24, 2 + k, 12 - k, 2 + k, 12 + k, kBlack);
+                fillRect(moveAll, 24, 22 - k, 12 - k, 22 - k, 12 + k, kBlack);
+            }
+            bool rejectMoveAll = !cat::isTextOrSpreadsheetCursorPixels(moveAll.data(), 24, 24, 12.0, 12.0);
+
+            auto resizeNS = makeBlank(24);
+            fillRect(resizeNS, 24, 11, 2, 13, 22, kBlack);
+            for (int k = 0; k < 5; ++k) {
+                fillRect(resizeNS, 24, 12 - k, 2 + k, 12 + k, 2 + k, kBlack);
+                fillRect(resizeNS, 24, 12 - k, 22 - k, 12 + k, 22 - k, kBlack);
+            }
+            bool rejectResizeNS = !cat::isTextOrSpreadsheetCursorPixels(resizeNS.data(), 24, 24, 12.0, 12.0);
+
+            // Excel column-resize split cursor (vertical center bar + left/right arrowheads ⇔)
+            auto colSplit = makeBlank(24);
+            fillRect(colSplit, 24, 11, 4, 13, 20, kBlack);
+            fillRect(colSplit, 24, 3, 11, 21, 13, kBlack);
+            for (int k = 0; k < 5; ++k) {
+                fillRect(colSplit, 24, 3 + k, 12 - k, 3 + k, 12 + k, kBlack);
+                fillRect(colSplit, 24, 21 - k, 12 - k, 21 - k, 12 + k, kBlack);
+            }
+            bool rejectColSplit = !cat::isTextOrSpreadsheetCursorPixels(colSplit.data(), 24, 24, 12.0, 12.0);
+
+            bool sysOk = catmac::SystemCursorClassifier::isCustomTextOrSpreadsheetCursor([NSCursor crosshairCursor]) &&
+                         catmac::SystemCursorClassifier::isCustomTextOrSpreadsheetCursor([NSCursor IBeamCursor]) &&
+                         !catmac::SystemCursorClassifier::isCustomTextOrSpreadsheetCursor([NSCursor arrowCursor]) &&
+                         !catmac::SystemCursorClassifier::isCustomTextOrSpreadsheetCursor([NSCursor pointingHandCursor]) &&
+                         !catmac::SystemCursorClassifier::isCustomTextOrSpreadsheetCursor([NSCursor resizeUpDownCursor]) &&
+                         !catmac::SystemCursorClassifier::isCustomTextOrSpreadsheetCursor([NSCursor resizeLeftRightCursor]);
+
+            check(okExcel && okOffsetCross && okThinCross && okCustomBeam &&
+                  rejectMoveAll && rejectResizeNS && rejectColSplit && sysOk,
+                  "Spreadsheet '+' & custom I-beam cursor classifier (WPS/Excel fade without false triggers)");
         }
 
         sprite.destroy();
@@ -2649,6 +3054,10 @@ int main(int argc, const char* argv[]) {
         app.cursorMgr.init(app.hideFromCapture);
         app.applyCaptureVisibility();
         app.lastGenPbCount = catmac::getGeneralPasteboardChangeCount();
+        app.globalHotkey.setCallback([&app]() {
+            if (!app.closing && !app.hotkeyRecording) app.togglePause();
+        });
+        app.syncPauseHotkeyRegistration();
 
         // Native macOS Menu Bar status item + cascading NSMenu
         app.trayMenu.create(
@@ -2681,7 +3090,10 @@ int main(int argc, const char* argv[]) {
             },
             [&app](bool open) {
                 app.menuOpen = open;
-                app.cursorMgr.setMenuSuspended(open);
+                if (open && app.hotkeyRecorder.isOpen()) {
+                    app.hotkeyRecorder.close(true);
+                }
+                app.cursorMgr.setMenuSuspended(open || app.hotkeyRecording);
                 if (open && (app.hasOrigin || app.dragging || app.yarnActive)) {
                     app.hasOrigin = false;
                     app.dragSeenHwDown = false;

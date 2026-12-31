@@ -18,6 +18,8 @@
 #include "cat_controller.h"
 #include "yarn.h"
 #include "laser.h"
+#include "cursor_shape.h"
+#include "hotkey.h"
 #include "tray_menu.h"
 
 #include <algorithm>
@@ -44,6 +46,7 @@ constexpr UINT WM_APP_TRAY  = WM_APP + 1;
 constexpr UINT WM_APP_MOUSE = WM_APP + 2;
 constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_WAKE  = WM_APP + 4;
+constexpr UINT WM_APP_CURSOR_ERROR = WM_APP + 5;
 constexpr UINT kMsgDpiChanged = 0x02E0; // WM_DPICHANGED
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
@@ -77,8 +80,14 @@ constexpr UINT IDM_OPACITY_RESET     = 1050;
 constexpr UINT IDM_FOLLOW_RESET      = 1051;
 constexpr UINT IDM_FOLLOW_CLASSIC    = 1053;
 constexpr UINT IDM_CHECK_UPDATES     = 1055;
+constexpr UINT IDM_OPEN_REPO         = 1056;
+constexpr UINT IDM_HOTKEY_TOGGLE     = 1057;
+constexpr UINT IDM_HOTKEY_EDIT       = 1058;
+constexpr UINT IDM_HOTKEY_RESET      = 1059;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
+constexpr int  kPauseHotkeyId        = 1;
+constexpr UINT kModNoRepeat          = 0x4000u;
 
 // Win10 2004+ / Win11 display affinity flag: completely invisible to screenshots & screen capture (no black box)
 constexpr DWORD kWdaNone               = 0x00000000u;
@@ -136,8 +145,11 @@ std::wstring getExePath() {
 
 std::wstring getExeDir() {
     std::wstring p = getExePath();
-    size_t pos = p.find_last_of(L"\\/");
-    return (pos == std::wstring::npos) ? L"." : p.substr(0, pos);
+    // Simple reverse scan avoids MSVC STL vectorized find_last_of, which triggers
+    // an MSVC 14.52 codegen bug emitting unguarded VEX vpxor on non-AVX CPUs (Issue #20).
+    size_t pos = p.size();
+    while (pos > 0 && p[pos - 1] != L'\\' && p[pos - 1] != L'/') --pos;
+    return (pos == 0) ? L"." : p.substr(0, pos - 1);
 }
 
 // ---- Auto-start (per-user HKCU Run key; registry value only, no files written) ----
@@ -175,6 +187,14 @@ bool setAutoStart(bool enable) {
 
 std::wstring activeEventName(DWORD pid) {
     return L"Local\\CatCursor.Active." + std::to_wstring(pid);
+}
+
+void showCursorRestoreError(HWND hwnd, bool en) {
+    MessageBoxW(hwnd,
+        en ? L"Failed to restore the system cursor. Please run \"恢复系统指针.bat\" in the app folder, or press Win+R, type main.cpl, and re-apply your mouse scheme. CatCursor has stopped replacing the cursor and can still be exited from the tray."
+           : L"系统指针恢复失败。请立即运行程序目录中的“恢复系统指针.bat”，或按 Win+R 输入 main.cpl 重新应用鼠标方案。程序已停止继续替换指针，仍可从托盘退出。",
+        en ? L"CatCursor · Cursor Restore Failed" : L"猫猫光标 · 指针恢复失败",
+        MB_OK | MB_ICONERROR);
 }
 
 // Dynamic Per-Monitor DPI lookup without linking shcore.lib statically
@@ -552,15 +572,147 @@ bool isSystemBusyCursor() {
     return (ci.hCursor == hWait || ci.hCursor == hApp);
 }
 
-// Fast O(1) check whether the OS cursor is currently the text-selection I-beam (IDC_IBEAM).
+// Inspects a single app-defined custom HCURSOR bitmap (supports both 32-bit alpha/masked color cursors
+// and classic 1-bit monochrome AND/XOR cursors used by Microsoft Excel & WPS Spreadsheets).
+// Always releases all temporary GDI objects before returning (0 handle leaks).
+bool inspectCustomWinCursorAsText(HCURSOR hCur) {
+    if (!hCur) return false;
+    ICONINFO ii{};
+    if (!GetIconInfo(hCur, &ii)) return false;
+
+    bool isMatch = false;
+    HDC hdc = GetDC(nullptr);
+    if (hdc) {
+        if (ii.hbmColor) {
+            BITMAP bm{};
+            if (GetObjectW(ii.hbmColor, sizeof(bm), &bm) && bm.bmWidth >= 8 && bm.bmHeight >= 8 &&
+                bm.bmWidth <= 128 && bm.bmHeight <= 128) {
+                int w = bm.bmWidth;
+                int h = bm.bmHeight;
+                std::vector<uint32_t> px(static_cast<size_t>(w) * h, 0u);
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -h; // top-down
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                if (GetDIBits(hdc, ii.hbmColor, 0, static_cast<UINT>(h), px.data(), &bi, DIB_RGB_COLORS)) {
+                    uint32_t maxA = 0;
+                    for (uint32_t p : px) maxA = std::max(maxA, (p >> 24) & 0xFFu);
+                    if (maxA == 0 && ii.hbmMask) {
+                        // Legacy non-alpha color cursor: transparency lives in the 1-bit AND mask (0=opaque, 1=transparent).
+                        std::vector<uint32_t> mpx(static_cast<size_t>(w) * h, 0u);
+                        if (GetDIBits(hdc, ii.hbmMask, 0, static_cast<UINT>(h), mpx.data(), &bi, DIB_RGB_COLORS)) {
+                            for (size_t i = 0; i < px.size(); ++i) {
+                                bool transparent = (mpx[i] & 0xFFFFFFu) != 0u;
+                                px[i] = transparent ? 0u : (0xFF000000u | (px[i] & 0x00FFFFFFu));
+                            }
+                        }
+                    }
+                    isMatch = cat::isTextOrSpreadsheetCursorPixels(
+                        px.data(), w, h, static_cast<double>(ii.xHotspot), static_cast<double>(ii.yHotspot));
+                }
+            }
+        } else if (ii.hbmMask) {
+            // Classic 1-bit monochrome cursor: hbmMask height is 2*h (top half = AND mask, bottom half = XOR mask).
+            BITMAP bm{};
+            if (GetObjectW(ii.hbmMask, sizeof(bm), &bm) && bm.bmWidth >= 8 && bm.bmHeight >= 16 &&
+                (bm.bmHeight % 2) == 0 && bm.bmWidth <= 128 && (bm.bmHeight / 2) <= 128) {
+                int w = bm.bmWidth;
+                int fullH = bm.bmHeight;
+                int h = fullH / 2;
+                std::vector<uint32_t> raw(static_cast<size_t>(w) * fullH, 0u);
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -fullH; // top-down: [0..h-1]=AND, [h..2h-1]=XOR
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                if (GetDIBits(hdc, ii.hbmMask, 0, static_cast<UINT>(fullH), raw.data(), &bi, DIB_RGB_COLORS)) {
+                    std::vector<uint32_t> px(static_cast<size_t>(w) * h, 0u);
+                    for (int y = 0; y < h; ++y) {
+                        for (int x = 0; x < w; ++x) {
+                            bool andBit = (raw[static_cast<size_t>(y) * w + x] & 0xFFFFFFu) != 0u;
+                            bool xorBit = (raw[static_cast<size_t>(y + h) * w + x] & 0xFFFFFFu) != 0u;
+                            if (andBit && !xorBit) {
+                                px[static_cast<size_t>(y) * w + x] = 0u; // transparent
+                            } else if (!andBit && xorBit) {
+                                px[static_cast<size_t>(y) * w + x] = 0xFFFFFFFFu; // solid white
+                            } else if (!andBit && !xorBit) {
+                                px[static_cast<size_t>(y) * w + x] = 0xFF000000u; // solid black
+                            } else {
+                                px[static_cast<size_t>(y) * w + x] = 0xFF808080u; // XOR invert (classic I-beam / cross)
+                            }
+                        }
+                    }
+                    isMatch = cat::isTextOrSpreadsheetCursorPixels(
+                        px.data(), w, h, static_cast<double>(ii.xHotspot), static_cast<double>(ii.yHotspot));
+                }
+            }
+        }
+        ReleaseDC(nullptr, hdc);
+    }
+
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask)  DeleteObject(ii.hbmMask);
+    return isMatch;
+}
+
+// Fast O(1) check whether the OS cursor is a text I-beam, system crosshair, or app-defined
+// spreadsheet '+' / custom I-beam cursor (Microsoft Excel, WPS Spreadsheets/Writer, LibreOffice Calc, Qt, Electron).
 // Also preserves text state while Windows' default "Hide pointer while typing" temporarily clears CURSOR_SHOWING.
 bool isSystemTextCursor(bool typingActive = false) {
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
     if (!GetCursorInfo(&ci) || !ci.hCursor) return false;
     if (!(ci.flags & CURSOR_SHOWING) && !typingActive) return false;
-    HCURSOR hBeam = LoadCursorW(nullptr, IDC_IBEAM);
-    return (hBeam != nullptr && ci.hCursor == hBeam);
+
+    HCURSOR hCur = ci.hCursor;
+    struct StdCursors {
+        HCURSOR ibeam, cross;
+        HCURSOR nonText[12];
+    };
+    static const StdCursors stdCur = {
+        LoadCursorW(nullptr, IDC_IBEAM),
+        LoadCursorW(nullptr, IDC_CROSS),
+        {
+            LoadCursorW(nullptr, IDC_ARROW),
+            LoadCursorW(nullptr, IDC_HAND),
+            LoadCursorW(nullptr, IDC_WAIT),
+            LoadCursorW(nullptr, IDC_APPSTARTING),
+            LoadCursorW(nullptr, IDC_NO),
+            LoadCursorW(nullptr, IDC_HELP),
+            LoadCursorW(nullptr, IDC_UPARROW),
+            LoadCursorW(nullptr, IDC_SIZEALL),
+            LoadCursorW(nullptr, IDC_SIZENS),
+            LoadCursorW(nullptr, IDC_SIZEWE),
+            LoadCursorW(nullptr, IDC_SIZENWSE),
+            LoadCursorW(nullptr, IDC_SIZENESW),
+        }
+    };
+    static HCURSOR lastCustomCur = nullptr;
+    static bool lastCustomResult = false;
+
+    if (hCur == stdCur.ibeam || hCur == stdCur.cross) {
+        lastCustomCur = nullptr;
+        return true;
+    }
+    // Fast reject all standard non-text system cursors (0 GDI calls on 99% of desktop cursors;
+    // also resets custom cache so destroyed/reused custom HCURSOR handles can never go stale).
+    for (HCURSOR stdNon : stdCur.nonText) {
+        if (hCur == stdNon) {
+            lastCustomCur = nullptr;
+            return false;
+        }
+    }
+
+    // O(1) 1-entry cache for app-defined custom HCURSOR handles (Excel/WPS '+' & Qt I-beam).
+    if (hCur == lastCustomCur) return lastCustomResult;
+    lastCustomCur = hCur;
+    lastCustomResult = inspectCustomWinCursorAsText(hCur);
+    return lastCustomResult;
 }
 
 struct WinImeRect {
@@ -833,11 +985,19 @@ struct App {
     bool showPawPads = true;    // default ON; toggleable in Settings
     bool showPawprints = false; // default OFF; toggleable in Settings
     bool fadeOnTextSelect = true;
+    bool pauseHotkeyEnabled = false; // default OFF; user opts in under Behavior & Follow
+    bool pauseHotkeyActive = false;
+    bool hotkeyRegistered = false;
+    bool hotkeyRecording = false;
+    cat::HotkeySpec pauseHotkey = cat::kDefaultPauseHotkey;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
     bool closing = false;
     bool drawn = false;
+    bool cursorFaulted = false;
+    bool exitWarningShown = false;
+    mutable bool prefsWarned = false;
     bool selfTest = false;
     bool clipListening = false;
 
@@ -912,6 +1072,8 @@ struct App {
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
     cat::LiquidGlassMenu trayMenu;
+    POINT lastMenuAnchor{};
+    bool hasLastMenuAnchor = false;
 
     bool useEnglish() const {
         return (langMode == LangMode::En) || (langMode == LangMode::Auto && !isSystemChinese());
@@ -920,6 +1082,18 @@ struct App {
     const wchar_t* trayTipRunning() const { return useEnglish() ? L"CatCursor" : L"猫猫光标"; }
     const wchar_t* trayTipPaused() const  { return useEnglish() ? L"CatCursor · Paused" : L"猫猫光标 · 已暂停"; }
     const wchar_t* trayTipSilent() const  { return useEnglish() ? L"CatCursor · Fullscreen Silent" : L"猫猫光标 · 全屏自动静默中"; }
+    const wchar_t* trayTipCursorFault() const {
+        return useEnglish() ? L"CatCursor · Cursor error, double-click tray"
+                            : L"猫猫光标 · 光标操作失败，双击托盘重试";
+    }
+    const wchar_t* trayTipPresentFault() const {
+        return useEnglish() ? L"CatCursor · Display failed, paused (double-click tray)"
+                            : L"猫猫光标 · 画面呈现失败，已暂停（双击托盘重试）";
+    }
+    const wchar_t* trayTipHookFault() const {
+        return useEnglish() ? L"CatCursor · Mouse hook failed, paused (double-click tray)"
+                            : L"猫猫光标 · 鼠标钩子安装失败，已暂停（双击托盘重试）";
+    }
 
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
 
@@ -1005,27 +1179,52 @@ struct App {
         if (f >> pp && (pp == 0 || pp == 1)) {
             showPawPads = (pp != 0);
         }
+        long long hkRaw = 0;
+        if (f >> hkRaw) {
+            cat::parseStoredHotkey(hkRaw, pauseHotkeyEnabled, pauseHotkey, false);
+        } else {
+            pauseHotkeyEnabled = false;
+            pauseHotkey = cat::kDefaultPauseHotkey;
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
 
     bool savePrefsToFile(const std::wstring& path) const {
-        std::ofstream f(path, std::ios::trunc);
-        if (!f) return false;
-        f << coatNameStr() << "\n"
-          << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
-          << (autoPauseFullscreen ? 1 : 0) << "\n"
-          << static_cast<int>(yarnMode) << "\n"
-          << (hideFromCapture ? 1 : 0) << "\n"
-          << (funAnimations ? 1 : 0) << "\n"
-          << (fadeOnTextSelect ? 1 : 0) << "\n"
-          << static_cast<int>(langMode) << "\n"
-          << opacityPct << "\n"
-          << static_cast<int>(followSpeed) << "\n"
-          << (showPawprints ? 1 : 0) << "\n"
-          << (showPawPads ? 1 : 0) << "\n";
-        f.flush();
-        return f.good();
+        std::string data = std::string(coatNameStr()) + "\n" +
+            std::to_string(sizeVal) + "\n" + std::to_string(fpsCap) + "\n" +
+            std::to_string(static_cast<int>(cursorStyle)) + "\n" +
+            (autoPauseFullscreen ? "1\n" : "0\n") +
+            std::to_string(static_cast<int>(yarnMode)) + "\n" +
+            (hideFromCapture ? "1\n" : "0\n") +
+            (funAnimations ? "1\n" : "0\n") +
+            (fadeOnTextSelect ? "1\n" : "0\n") +
+            std::to_string(static_cast<int>(langMode)) + "\n" +
+            std::to_string(opacityPct) + "\n" +
+            std::to_string(static_cast<int>(followSpeed)) + "\n" +
+            (showPawprints ? "1\n" : "0\n") +
+            (showPawPads ? "1\n" : "0\n") +
+            std::to_string(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, false)) + "\n";
+
+        // Atomic write via sibling .tmp + FlushFileBuffers + MoveFileExW so AV locks / full disk never corrupt prefs.
+        std::wstring tempPath = path + L".tmp";
+        HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+                  written == data.size() && FlushFileBuffers(file);
+        CloseHandle(file);
+        if (!ok) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tempPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        return true;
     }
 
     bool loadPrefsFromRegistry(const wchar_t* regKey = kPrefsRegKey) {
@@ -1071,6 +1270,13 @@ struct App {
         }
         if (readDword(L"ShowPawprints", v) && v <= 1) { showPawprints = (v != 0); anyLoaded = true; }
         if (readDword(L"ShowPawPads", v) && v <= 1) { showPawPads = (v != 0); anyLoaded = true; }
+        if (readDword(L"PauseHotkey", v)) {
+            cat::parseStoredHotkey(static_cast<long long>(v), pauseHotkeyEnabled, pauseHotkey, false);
+            anyLoaded = true;
+        } else {
+            pauseHotkeyEnabled = false;
+            pauseHotkey = cat::kDefaultPauseHotkey;
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         RegCloseKey(key);
         return anyLoaded;
@@ -1105,6 +1311,7 @@ struct App {
         writeDword(L"FollowSpeed", static_cast<DWORD>(followSpeed));
         writeDword(L"ShowPawprints", showPawprints ? 1u : 0u);
         writeDword(L"ShowPawPads", showPawPads ? 1u : 0u);
+        writeDword(L"PauseHotkey", static_cast<DWORD>(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, false)));
         RegCloseKey(key);
         return ok;
     }
@@ -1117,10 +1324,21 @@ struct App {
         }
     }
 
-    void savePrefs() const {
-        if (selfTest) return;
-        savePrefsToFile(prefsPath());
-        savePrefsToRegistry();
+    bool savePrefs() const {
+        if (selfTest) return true;
+        bool fileOk = savePrefsToFile(prefsPath());
+        bool regOk  = savePrefsToRegistry();
+        // Stay silent when read-only folder falls back cleanly to HKCU registry; only warn once if both fail.
+        if (!fileOk && !regOk && !prefsWarned) {
+            prefsWarned = true;
+            MessageBoxW(msgHwnd,
+                useEnglish()
+                    ? L"Failed to save settings to preferences.txt and Windows Registry. Existing preferences were kept intact."
+                    : L"配置保存到 preferences.txt 与注册表均失败，原有配置未被破坏。请检查目录权限或磁盘空间。",
+                useEnglish() ? L"CatCursor · Save Failed" : L"猫猫光标 · 配置保存失败",
+                MB_OK | MB_ICONWARNING);
+        }
+        return fileOk || regOk;
     }
 
     void applyCaptureVisibility() {
@@ -1249,23 +1467,37 @@ struct App {
         }
     }
 
-    void restoreCursor() {
+    bool restoreCursor() {
         if (activeEvent && WaitForSingleObject(activeEvent, 0) == WAIT_OBJECT_0) {
-            if (cat::LaserCursor::restore()) {
-                ResetEvent(activeEvent);
-            }
+            if (!cat::LaserCursor::restore()) return false;
+            ResetEvent(activeEvent);
         }
+        return true;
+    }
+
+    void restoreCursorForExit() {
+        closing = true;
+        if (restoreCursor() || exitWarningShown) return;
+        // If guard process is still alive, it will restore the system cursor when we exit.
+        if (guardProc && WaitForSingleObject(guardProc, 0) != WAIT_OBJECT_0) return;
+        exitWarningShown = true;
+        showCursorRestoreError(nullptr, useEnglish());
     }
 
     bool applyCursor(bool hidden, bool fullSync = true) {
         if (selfTest) return true;
+        if (cursorFaulted) return false;
         if (cursorStyle == cat::CursorStyle::SystemNative) {
+            if (restoreCursor()) return true;
+        } else {
+            if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
+            SetEvent(activeEvent);
+            if (cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy, fullSync, dpiScale)) return true;
             restoreCursor();
-            return true;
         }
-        if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
-        SetEvent(activeEvent);
-        return cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy, fullSync, dpiScale);
+        cursorFaulted = true;
+        if (msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+        return false;
     }
 
     bool isWandSettling() const {
@@ -1347,17 +1579,44 @@ struct App {
     }
 
     void addTrayIcon() {
+        HICON existingIcon = nid.hIcon;
         nid = {};
         nid.cbSize = sizeof(nid);
         nid.hWnd = msgHwnd;
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
-                                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+        nid.hIcon = existingIcon ? existingIcon : static_cast<HICON>(LoadImageW(
+            hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
         if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         wcsncpy_s(nid.szTip, trayTipRunning(), _TRUNCATE);
         trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+    }
+
+    bool addTrayIconWithRetry() {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt > 0) Sleep(500);
+            addTrayIcon();
+            if (trayAdded) return true;
+        }
+        return false;
+    }
+
+    void handleTrayUnavailable() {
+        if (closing) return;
+        closing = true;
+        bool restored = restoreCursor();
+        bool en = useEnglish();
+        MessageBoxW(msgHwnd,
+            restored
+                ? (en ? L"Failed to create the system tray icon, so CatCursor will exit. Please relaunch or check Explorer / taskbar settings."
+                      : L"系统托盘图标创建失败，程序将退出。请重启程序；若问题持续，请检查资源管理器或系统托盘设置。")
+                : (en ? L"System tray is unavailable and cursor restore failed. Please run \"恢复系统指针.bat\" in the app folder, or press Win+R, type main.cpl, and re-apply your mouse scheme."
+                      : L"系统托盘不可用，且系统指针恢复失败。请立即运行程序目录中的“恢复系统指针.bat”，或按 Win+R 输入 main.cpl 重新应用鼠标方案。"),
+            en ? L"CatCursor · Tray Unavailable" : L"猫猫光标 · 无法显示托盘图标",
+            MB_OK | MB_ICONERROR);
+        DestroyWindow(msgHwnd);
     }
 
     void removeTrayIcon() {
@@ -1379,9 +1638,11 @@ struct App {
             IDM_CUR_CATNIP, IDM_CUR_LASER_DOT, IDM_CUR_DOT, IDM_CUR_NATIVE,
             IDM_YARN_HIDE_FILE, IDM_YARN_ALWAYS, IDM_YARN_OFF,
             IDM_FOLLOW_RESET, IDM_FOLLOW_CLASSIC,
+            IDM_HOTKEY_TOGGLE, IDM_HOTKEY_EDIT, IDM_HOTKEY_RESET,
             IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
             IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
             IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_PAW_PADS, IDM_PAWPRINTS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
+            IDM_OPEN_REPO,
             IDM_CHECK_UPDATES,
             IDM_TOGGLE, IDM_EXIT
         };
@@ -1407,6 +1668,9 @@ struct App {
         st.autoStart = isAutoStartEnabled();
         st.userPaused = userPaused;
         st.autoPaused = autoPaused;
+        st.pauseHotkeyEnabled = pauseHotkeyEnabled;
+        st.pauseHotkeyActive = pauseHotkeyActive;
+        st.pauseHotkey = cat::formatHotkeyWide(pauseHotkey);
         return st;
     }
 
@@ -1476,7 +1740,10 @@ struct App {
             case IDM_CUR_NATIVE:
                 cursorStyle = cat::CursorStyle::SystemNative;
                 savePrefs();
-                restoreCursor();
+                if (!restoreCursor()) {
+                    cursorFaulted = true;
+                    if (msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+                }
                 break;
             case IDM_YARN_ALWAYS:
                 yarnMode = YarnMode::Always;
@@ -1538,6 +1805,18 @@ struct App {
             case IDM_CHECK_UPDATES:
                 triggerUpdateCheck();
                 break;
+            case IDM_OPEN_REPO:
+                openRepoPage();
+                break;
+            case IDM_HOTKEY_TOGGLE:
+                togglePauseHotkey();
+                break;
+            case IDM_HOTKEY_EDIT:
+                beginHotkeyRecording();
+                break;
+            case IDM_HOTKEY_RESET:
+                resetPauseHotkeyToDefault();
+                break;
             case IDM_TOGGLE:      togglePause(); break;
             case IDM_EXIT:        DestroyWindow(msgHwnd); break;
         }
@@ -1545,6 +1824,142 @@ struct App {
             double now = nowMs();
             renderFrame(now);
             armNextTimer(now);
+        }
+    }
+
+    void openRepoPage() {
+        if (selfTest || closing) return;
+        std::wstring wUrl(cat::kRepoUrl, cat::kRepoUrl + std::strlen(cat::kRepoUrl));
+        ShellExecuteW(nullptr, L"open", wUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    static UINT winHotkeyMods(uint32_t mods) {
+        UINT out = kModNoRepeat;
+        if (mods & cat::kHotkeyModAlt)   out |= MOD_ALT;
+        if (mods & cat::kHotkeyModCtrl)  out |= MOD_CONTROL;
+        if (mods & cat::kHotkeyModShift) out |= MOD_SHIFT;
+        return out;
+    }
+
+    bool registerHotkeySpec(const cat::HotkeySpec& hk) {
+        suspendPauseHotkey();
+        if (!msgHwnd || !cat::isValidHotkey(hk, false)) return false;
+        if (RegisterHotKey(msgHwnd, kPauseHotkeyId, winHotkeyMods(hk.mods), hk.key) != FALSE) {
+            hotkeyRegistered = true;
+            pauseHotkeyActive = true;
+            return true;
+        }
+        return false;
+    }
+
+    void suspendPauseHotkey() {
+        if (hotkeyRegistered && msgHwnd) {
+            UnregisterHotKey(msgHwnd, kPauseHotkeyId);
+        }
+        hotkeyRegistered = false;
+        pauseHotkeyActive = false;
+    }
+
+    bool syncPauseHotkeyRegistration() {
+        if (closing) return false;
+        if (!pauseHotkeyEnabled) {
+            suspendPauseHotkey();
+            return true;
+        }
+        return registerHotkeySpec(pauseHotkey);
+    }
+
+    bool askCustomizeTakenHotkey(const cat::HotkeySpec& hk) {
+        if (selfTest || closing) return false;
+        std::wstring disp = cat::formatHotkeyWide(hk);
+        bool en = useEnglish();
+        std::wstring msg = en
+            ? (L"Shortcut " + disp + L" is already used by the system or another app.\n\nChoose another shortcut now?")
+            : (L"快捷键 " + disp + L" 已被系统或其他应用占用。\n\n是否立即自定义其他组合？");
+        int res = MessageBoxW(msgHwnd, msg.c_str(),
+                              en ? L"CatCursor · Shortcut in Use" : L"猫猫光标 · 快捷键已被占用",
+                              MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+        return res == IDYES;
+    }
+
+    void togglePauseHotkey() {
+        if (closing) return;
+        if (pauseHotkeyEnabled) {
+            pauseHotkeyEnabled = false;
+            suspendPauseHotkey();
+            savePrefs();
+            return;
+        }
+        if (registerHotkeySpec(pauseHotkey)) {
+            pauseHotkeyEnabled = true;
+            savePrefs();
+        } else {
+            pauseHotkeyEnabled = false;
+            pauseHotkeyActive = false;
+            savePrefs();
+            if (askCustomizeTakenHotkey(pauseHotkey)) {
+                beginHotkeyRecording();
+            }
+        }
+    }
+
+    void beginHotkeyRecording() {
+        if (selfTest || closing) return;
+        hotkeyRecording = true;
+        suspendPauseHotkey();
+
+        POINT pt{};
+        if (hasLastMenuAnchor) pt = lastMenuAnchor;
+        else GetCursorPos(&pt);
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        RECT menuWork{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            menuWork = mi.rcWork;
+        }
+        double menuDpi = getMonitorDpiScale(mon);
+        bool en = useEnglish();
+        std::wstring curDisp = cat::formatHotkeyWide(pauseHotkey);
+
+        bool opened = trayMenu.openHotkeyRecorder(
+            hInst, pt, menuWork, menuDpi, en, curDisp, pauseHotkeyEnabled, hideFromCapture, true,
+            [this](const cat::HotkeySpec& hk) -> std::wstring {
+                if (!registerHotkeySpec(hk)) {
+                    std::wstring disp = cat::formatHotkeyWide(hk);
+                    return useEnglish()
+                        ? (L"Shortcut " + disp + L" is already in use; try another.")
+                        : (L"快捷键 " + disp + L" 已被占用，请换其他组合");
+                }
+                pauseHotkey = hk;
+                pauseHotkeyEnabled = true;
+                pauseHotkeyActive = true;
+                hotkeyRecording = false;
+                savePrefs();
+                return L"";
+            },
+            [this]() {
+                hotkeyRecording = false;
+                syncPauseHotkeyRegistration();
+            });
+        if (!opened) {
+            hotkeyRecording = false;
+            syncPauseHotkeyRegistration();
+        }
+    }
+
+    void resetPauseHotkeyToDefault() {
+        if (closing) return;
+        pauseHotkey = cat::kDefaultPauseHotkey;
+        if (pauseHotkeyEnabled) {
+            bool ok = registerHotkeySpec(pauseHotkey);
+            savePrefs();
+            if (!ok && askCustomizeTakenHotkey(pauseHotkey)) {
+                beginHotkeyRecording();
+            }
+        } else {
+            pauseHotkeyActive = false;
+            savePrefs();
         }
     }
 
@@ -1623,6 +2038,8 @@ struct App {
         }
         POINT pt{};
         GetCursorPos(&pt);
+        lastMenuAnchor = pt;
+        hasLastMenuAnchor = true;
         HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         RECT menuWork{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
         MONITORINFO mi{};
@@ -2286,7 +2703,14 @@ struct App {
         if (std::fabs(catAlpha - catAlphaTarget) < 0.6) catAlpha = catAlphaTarget;
         uint8_t presentAlpha = static_cast<uint8_t>(std::lround(std::clamp(catAlpha, 24.0, 255.0)));
 
-        catWin.present(physX, physY, presentAlpha);
+        if (!catWin.present(physX, physY, presentAlpha)) {
+            if (drawn && !selfTest) {
+                userPaused = true;
+                syncActiveState();
+                updateTrayTip(trayTipPresentFault());
+            }
+            return;
+        }
 
         if (fileDragging && !filePushGrabbed) {
             filePushGrabbed = ctrl->grab(0.0, 0.0);
@@ -2401,7 +2825,8 @@ struct App {
         bool wantSuspend = userPaused || (autoPauseFullscreen && autoPaused);
         if (wantSuspend == suspended) {
             if (suspended) {
-                updateTrayTip(userPaused ? trayTipPaused() : trayTipSilent());
+                updateTrayTip(cursorFaulted ? trayTipCursorFault()
+                                            : (userPaused ? trayTipPaused() : trayTipSilent()));
             }
             return;
         }
@@ -2433,12 +2858,30 @@ struct App {
         if (suspended) {
             if (waitTimer) CancelWaitableTimer(waitTimer);
             uninstallMouseHook();
-            restoreCursor();
+            if (!restoreCursor()) {
+                bool shouldNotify = !cursorFaulted;
+                cursorFaulted = true;
+                if (shouldNotify && msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+            }
             ctrl.reset();
             catWin.hide(false);
-            updateTrayTip(userPaused ? trayTipPaused() : trayTipSilent());
+            updateTrayTip(cursorFaulted ? trayTipCursorFault()
+                                        : (userPaused ? trayTipPaused() : trayTipSilent()));
         } else {
-            installMouseHook();
+            if (cursorFaulted && !restoreCursor()) {
+                suspended = true;
+                userPaused = true;
+                if (msgHwnd) PostMessageW(msgHwnd, WM_APP_CURSOR_ERROR, 0, 0);
+                updateTrayTip(trayTipCursorFault());
+                return;
+            }
+            if (!installMouseHook()) {
+                suspended = true;
+                userPaused = true;
+                updateTrayTip(trayTipHookFault());
+                return;
+            }
+            cursorFaulted = false;
             prevAsyncPrimaryDown = queryPrimaryMouseDown();
             POINT pt{};
             GetCursorPos(&pt);
@@ -2446,6 +2889,7 @@ struct App {
             double now = nowMs();
             pollPointer(pt, now);
             renderFrame(now);
+            if (suspended) return; // renderFrame may re-pause if present() failed
             if (drawn && (!activeEvent || WaitForSingleObject(activeEvent, 0) != WAIT_OBJECT_0)) {
                 applyCursor(false, true);
             }
@@ -2602,7 +3046,7 @@ LRESULT CALLBACK spriteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_app && msg == g_app->taskbarCreatedMsg && msg != 0) {
-        g_app->addTrayIcon();
+        if (!g_app->addTrayIconWithRetry()) g_app->handleTrayUnavailable();
         g_app->refreshDisplayMetrics(true);
         return 0;
     }
@@ -2647,15 +3091,32 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app->armNextTimer(now);
             }
             return 0;
+        case WM_APP_CURSOR_ERROR:
+            if (g_app && !g_app->closing) {
+                g_app->userPaused = true;
+                g_app->syncActiveState();
+                bool needsManualRestore = g_app->activeEvent &&
+                    WaitForSingleObject(g_app->activeEvent, 0) == WAIT_OBJECT_0;
+                if (needsManualRestore) showCursorRestoreError(hwnd, g_app->useEnglish());
+            }
+            return 0;
         case WM_APP_GUARD_DEAD:
             if (g_app && !g_app->closing) {
-                g_app->restoreCursor();
+                g_app->restoreCursorForExit();
                 DestroyWindow(hwnd);
             }
             return 0;
         case WM_TIMER:
             if (g_app && wp == IDT_FULLSCREEN_CHECK) {
                 g_app->checkFullscreen();
+            }
+            return 0;
+        case WM_HOTKEY:
+            if (g_app && static_cast<int>(wp) == kPauseHotkeyId && !g_app->closing && !g_app->hotkeyRecording) {
+                if (g_app->trayMenu.isOpen() && !g_app->trayMenu.isRecordingHotkey()) {
+                    g_app->trayMenu.close();
+                }
+                g_app->togglePause();
             }
             return 0;
         case WM_COMMAND:
@@ -2959,6 +3420,9 @@ int runRenderMenu(const std::wstring& outDir) {
     st.textFade = true;
     st.hideCapture = false;
     st.autoStart = true;
+    st.pauseHotkeyEnabled = true;
+    st.pauseHotkeyActive = true;
+    st.pauseHotkey = L"Alt+Q";
 
     std::vector<uint32_t> px;
     int w = 0, h = 0;
@@ -2998,6 +3462,11 @@ int runRenderMenu(const std::wstring& outDir) {
         !savePremulBgraAsPng(outDir + L"\\menu_opacity_zh.png", px.data(), w, h, false)) {
         ok = false;
     }
+    // 6) Dark ZH: "暂停快捷键" submenu open right beside Pause Cat
+    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h, 8) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_hotkey_zh.png", px.data(), w, h, false)) {
+        ok = false;
+    }
     return ok ? 0 : 1;
 }
 
@@ -3014,6 +3483,8 @@ int runSelfTest(HINSTANCE hInst) {
 
     app.spriteClassName = sc.lpszClassName;
     if (!app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName)) {
+        std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
+        log << "status=fail reason=sprite-window-create\n";
         return 1;
     }
 
@@ -3107,6 +3578,8 @@ int runSelfTest(HINSTANCE hInst) {
             ShowWindow(hSmall, SW_SHOWNOACTIVATE);
             if (isWindowFullscreen(hSmall)) fsTestOk = false;
             DestroyWindow(hSmall);
+        } else {
+            fsTestOk = false;
         }
         HWND hFull = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED, fc.lpszClassName, L"",
             WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hInst, nullptr);
@@ -3115,6 +3588,8 @@ int runSelfTest(HINSTANCE hInst) {
             ShowWindow(hFull, SW_SHOWNOACTIVATE);
             if (!isWindowFullscreen(hFull)) fsTestOk = false;
             DestroyWindow(hFull);
+        } else {
+            fsTestOk = false;
         }
     }
 
@@ -3327,10 +3802,19 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->followSpeed = 180;
         wApp->showPawprints = true;
         wApp->showPawPads = false;
+        wApp->pauseHotkeyEnabled = true;
+        wApp->pauseHotkey = {cat::kHotkeyModCtrl | cat::kHotkeyModShift, 'P'};
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
         CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
         if (!wApp->savePrefsToFile(tmpPref)) prefsOk = false;
+        if (GetFileAttributesW((tmpPref + L".tmp").c_str()) != INVALID_FILE_ATTRIBUTES) prefsOk = false;
+        // Verify cursorFaulted guard stops repeated swap attempts without touching desktop cursor
+        {
+            App faultApp;
+            faultApp.cursorFaulted = true;
+            if (faultApp.applyCursor(false, true)) prefsOk = false;
+        }
         auto rFile = std::make_unique<App>();
         if (!rFile->loadPrefsFromFile(tmpPref) ||
             rFile->coat != wApp->coat || rFile->sizeVal != wApp->sizeVal || rFile->fpsCap != wApp->fpsCap ||
@@ -3338,11 +3822,20 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
             rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode ||
             rFile->opacityPct != wApp->opacityPct || rFile->followSpeed != wApp->followSpeed ||
-            rFile->showPawprints != wApp->showPawprints || rFile->showPawPads != wApp->showPawPads) {
+            rFile->showPawprints != wApp->showPawprints || rFile->showPawPads != wApp->showPawPads ||
+            rFile->pauseHotkeyEnabled != true || rFile->pauseHotkey != wApp->pauseHotkey) {
             prefsOk = false;
         }
-        // Legacy files (deprecated CatnipWandStatic=2, legacy 0/1/2 FollowSpeed, missing/invalid -> 100,
-        // missing ShowPawprints -> false, missing ShowPawPads -> true)
+        // Verify toggling OFF still preserves customized pauseHotkey across save/load
+        wApp->pauseHotkeyEnabled = false;
+        if (!wApp->savePrefsToFile(tmpPref)) prefsOk = false;
+        auto rFileOff = std::make_unique<App>();
+        if (!rFileOff->loadPrefsFromFile(tmpPref) ||
+            rFileOff->pauseHotkeyEnabled != false || rFileOff->pauseHotkey != wApp->pauseHotkey) {
+            prefsOk = false;
+        }
+        wApp->pauseHotkeyEnabled = true;
+        // Legacy 14-line files and invalid line-15 hotkey values must cleanly default to OFF + Alt+Q
         for (const char* suffix : {"", "-1\n", "3\n", "0\n"}) {
             std::ofstream(tmpPref, std::ios::trunc) << "black\n78\n60\n2\n1\n1\n0\n1\n1\n2\n85\n" << suffix;
             auto legacy = std::make_unique<App>();
@@ -3351,7 +3844,18 @@ int runSelfTest(HINSTANCE hInst) {
                 legacy->opacityPct != 85 ||
                 legacy->followSpeed != cat::kFollowSpeedDefault ||
                 legacy->showPawprints != false ||
-                legacy->showPawPads != true) prefsOk = false;
+                legacy->showPawPads != true ||
+                legacy->pauseHotkeyEnabled != false ||
+                legacy->pauseHotkey != cat::kDefaultPauseHotkey) prefsOk = false;
+        }
+        // Invalid line-15 (plain key without modifier, macOS Cmd bit on Windows, negative) -> fallback OFF + Alt+Q
+        for (const char* badHk : {"-5\n", "81\n", "1638481\n"}) {
+            std::ofstream(tmpPref, std::ios::trunc)
+                << "black\n78\n60\n0\n1\n1\n0\n1\n1\n0\n100\n100\n0\n1\n" << badHk;
+            auto badLoad = std::make_unique<App>();
+            if (!badLoad->loadPrefsFromFile(tmpPref) ||
+                badLoad->pauseHotkeyEnabled != false ||
+                badLoad->pauseHotkey != cat::kDefaultPauseHotkey) prefsOk = false;
         }
         {
             std::ofstream(tmpPref, std::ios::trunc) << "black\n78\n60\n0\n1\n1\n0\n1\n1\n0\n100\n1\n";
@@ -3371,7 +3875,8 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
             rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode ||
             rReg->opacityPct != wApp->opacityPct || rReg->followSpeed != wApp->followSpeed ||
-            rReg->showPawprints != wApp->showPawprints || rReg->showPawPads != wApp->showPawPads) {
+            rReg->showPawprints != wApp->showPawprints || rReg->showPawPads != wApp->showPawPads ||
+            rReg->pauseHotkeyEnabled != true || rReg->pauseHotkey != wApp->pauseHotkey) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
@@ -3801,6 +4306,83 @@ int runSelfTest(HINSTANCE hInst) {
         app.opacityPct = 100;
         for (int i = 0; i < 40; ++i) { t += 16.0; app.renderFrame(t); }
         if (app.catAlpha < 250.0) textFadeOk = false;
+
+        // Verify custom spreadsheet '+' & custom I-beam shape classifier (WPS / Excel) + 0 GDI leaks on Win32 HCURSOR
+        {
+            auto makeBlank = [](int s) { return std::vector<uint32_t>(static_cast<size_t>(s) * s, 0u); };
+            auto fillRect = [](std::vector<uint32_t>& px, int s, int x0, int y0, int x1, int y1, uint32_t col) {
+                for (int y = std::max(0, y0); y <= std::min(s - 1, y1); ++y)
+                    for (int x = std::max(0, x0); x <= std::min(s - 1, x1); ++x)
+                        px[static_cast<size_t>(y) * s + x] = col;
+            };
+            auto excelCross = makeBlank(24);
+            fillRect(excelCross, 24, 9, 3, 15, 21, 0xFF000000u);
+            fillRect(excelCross, 24, 3, 9, 21, 15, 0xFF000000u);
+            fillRect(excelCross, 24, 10, 4, 14, 20, 0xFFFFFFFFu);
+            fillRect(excelCross, 24, 4, 10, 20, 14, 0xFFFFFFFFu);
+            if (!cat::isTextOrSpreadsheetCursorPixels(excelCross.data(), 24, 24, 12.0, 12.0)) textFadeOk = false;
+
+            auto customBeam = makeBlank(24);
+            fillRect(customBeam, 24, 7, 3, 15, 4, 0xFF000000u);
+            fillRect(customBeam, 24, 10, 3, 12, 20, 0xFF000000u);
+            fillRect(customBeam, 24, 7, 19, 15, 20, 0xFF000000u);
+            if (!cat::isTextOrSpreadsheetCursorPixels(customBeam.data(), 24, 24, 11.0, 11.5)) textFadeOk = false;
+
+            auto moveAll = makeBlank(24);
+            fillRect(moveAll, 24, 11, 2, 13, 22, 0xFF000000u);
+            fillRect(moveAll, 24, 2, 11, 22, 13, 0xFF000000u);
+            for (int k = 0; k < 5; ++k) {
+                fillRect(moveAll, 24, 12 - k, 2 + k, 12 + k, 2 + k, 0xFF000000u);
+                fillRect(moveAll, 24, 12 - k, 22 - k, 12 + k, 22 - k, 0xFF000000u);
+                fillRect(moveAll, 24, 2 + k, 12 - k, 2 + k, 12 + k, 0xFF000000u);
+                fillRect(moveAll, 24, 22 - k, 12 - k, 22 - k, 12 + k, 0xFF000000u);
+            }
+            if (cat::isTextOrSpreadsheetCursorPixels(moveAll.data(), 24, 24, 12.0, 12.0)) textFadeOk = false;
+
+            auto colSplit = makeBlank(24);
+            fillRect(colSplit, 24, 11, 4, 13, 20, 0xFF000000u);
+            fillRect(colSplit, 24, 3, 11, 21, 13, 0xFF000000u);
+            for (int k = 0; k < 5; ++k) {
+                fillRect(colSplit, 24, 3 + k, 12 - k, 3 + k, 12 + k, 0xFF000000u);
+                fillRect(colSplit, 24, 21 - k, 12 - k, 21 - k, 12 + k, 0xFF000000u);
+            }
+            if (cat::isTextOrSpreadsheetCursorPixels(colSplit.data(), 24, 24, 12.0, 12.0)) textFadeOk = false;
+
+            // Real Win32 HCURSOR round-trip via inspectCustomWinCursorAsText with 0 GDI handle leak
+            DWORD gdiC0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            BITMAPV5HEADER bi{};
+            bi.bV5Size = sizeof(BITMAPV5HEADER);
+            bi.bV5Width = 24;
+            bi.bV5Height = -24;
+            bi.bV5Planes = 1;
+            bi.bV5BitCount = 32;
+            bi.bV5Compression = BI_BITFIELDS;
+            bi.bV5RedMask = 0x00FF0000; bi.bV5GreenMask = 0x0000FF00;
+            bi.bV5BlueMask = 0x000000FF; bi.bV5AlphaMask = 0xFF000000;
+            void* cBits = nullptr;
+            HDC scr = GetDC(nullptr);
+            HBITMAP hCol = CreateDIBSection(scr, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &cBits, nullptr, 0);
+            ReleaseDC(nullptr, scr);
+            uint8_t mskBits[24 * 4]{};
+            HBITMAP hMsk = CreateBitmap(24, 24, 1, 1, mskBits);
+            if (hCol && cBits && hMsk) {
+                std::memcpy(cBits, excelCross.data(), excelCross.size() * 4);
+                ICONINFO ciInfo{};
+                ciInfo.fIcon = FALSE;
+                ciInfo.xHotspot = 12;
+                ciInfo.yHotspot = 12;
+                ciInfo.hbmColor = hCol;
+                ciInfo.hbmMask = hMsk;
+                HICON hTestCur = CreateIconIndirect(&ciInfo);
+                if (!hTestCur || !inspectCustomWinCursorAsText(static_cast<HCURSOR>(hTestCur))) textFadeOk = false;
+                if (hTestCur) DestroyIcon(hTestCur);
+            } else {
+                textFadeOk = false;
+            }
+            if (hCol) DeleteObject(hCol);
+            if (hMsk) DeleteObject(hMsk);
+            if (GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) != gdiC0) textFadeOk = false;
+        }
     }
 
     // Verify TranslucentTB-style cascading Fluent MenuFlyout renders cleanly in dark & light themes,
@@ -3918,14 +4500,28 @@ int runSelfTest(HINSTANCE hInst) {
                      [&](UINT cid, bool) { clickedCmd = cid; ++clickCount; }, false, false)) {
             trayMenuOk = false;
         } else {
-            int sx = 0, sy = 0, ux = 0, uy = 0;
+            int sx = 0, sy = 0, ux = 0, uy = 0, rx = 0, ry = 0;
             if (!tm.getMainSubmenuCenter(4, sx, sy)) trayMenuOk = false;
             SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(sx, sy));
+            if (!tm.isSubOpen() || !tm.getSubItemCenterByCmd(IDM_OPEN_REPO, rx, ry)) trayMenuOk = false;
             if (!tm.isSubOpen() || !tm.getSubItemCenterByCmd(IDM_CHECK_UPDATES, ux, uy)) trayMenuOk = false;
             SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ux, uy));
             SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(ux, uy));
             if (clickedCmd != IDM_CHECK_UPDATES || tm.isOpen()) trayMenuOk = false;
             tm.close();
+            // Also verify GitHub Repository item dispatches cleanly (Issue #24)
+            if (tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                        [&]() { return app.getTrayMenuState(); },
+                        [&](UINT cid, bool) { clickedCmd = cid; ++clickCount; }, false, false)) {
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(sx, sy));
+                if (!tm.isSubOpen() || !tm.getSubItemCenterByCmd(IDM_OPEN_REPO, rx, ry)) trayMenuOk = false;
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(rx, ry));
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(rx, ry));
+                if (clickedCmd != IDM_OPEN_REPO || tm.isOpen()) trayMenuOk = false;
+                tm.close();
+            } else {
+                trayMenuOk = false;
+            }
         }
         // 7) Verify Cursor Style submenu (subIdx=2) exposes Black Dot (IDM_CUR_DOT) while keeping CatnipWand default
         if (app.cursorStyle != cat::CursorStyle::CatnipWand) trayMenuOk = false;
@@ -3971,6 +4567,81 @@ int runSelfTest(HINSTANCE hInst) {
                 tm.close();
             }
         }
+        // 9) Verify Global Pause Shortcut submenu (subIdx=8, right below Pause Cat) + inline recorder panel
+        //    (accept, invalid reject, occupied reject, Esc cancel, WA_INACTIVE cancel, top-bar anchor, 0 handle leaks)
+        {
+            if (tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                        [&]() { return app.getTrayMenuState(); },
+                        [&](UINT cid, bool) { clickedCmd = cid; ++clickCount; }, false, false)) {
+                int bx = 0, by = 0, px = 0, py = 0, tgx = 0, tgy = 0, edx = 0, edy = 0, rsx = 0, rsy = 0;
+                // Behavior & Follow (subIdx=3) must stay clean without hotkey items
+                if (!tm.getMainSubmenuCenter(3, bx, by)) trayMenuOk = false;
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(bx, by));
+                if (!tm.isSubOpen() || tm.getSubItemCenterByCmd(IDM_HOTKEY_TOGGLE, tgx, tgy)) trayMenuOk = false;
+                // Pause Shortcut submenu (subIdx=8) right below Pause Cat exposes Toggle / Customize / Reset
+                if (!tm.getMainSubmenuCenter(8, px, py)) trayMenuOk = false;
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(px, py));
+                if (!tm.isSubOpen() ||
+                    !tm.getSubItemCenterByCmd(IDM_HOTKEY_TOGGLE, tgx, tgy) ||
+                    !tm.getSubItemCenterByCmd(IDM_HOTKEY_EDIT, edx, edy) ||
+                    !tm.getSubItemCenterByCmd(IDM_HOTKEY_RESET, rsx, rsy)) {
+                    trayMenuOk = false;
+                }
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(edx, edy));
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(edx, edy));
+                if (clickedCmd != IDM_HOTKEY_EDIT || tm.isOpen()) trayMenuOk = false;
+                tm.close();
+            } else {
+                trayMenuOk = false;
+            }
+
+            // Recorder panel tests: invalid key, occupied key, accepted key, Esc cancel, WA_INACTIVE cancel, top-bar anchor
+            cat::HotkeySpec acceptedHk{};
+            int cancelCount = 0;
+            bool rejectNext = true;
+            POINT topBarPt{app.workRect.right - 80, app.workRect.top + 8};
+            if (!tm.openHotkeyRecorder(hInst, topBarPt, app.workRect, app.dpiScale, false, L"Alt+Q", false, false, false,
+                                       [&](const cat::HotkeySpec& hk) -> std::wstring {
+                                           if (rejectNext) { rejectNext = false; return L"taken"; }
+                                           acceptedHk = hk;
+                                           return L"";
+                                       },
+                                       [&]() { ++cancelCount; })) {
+                trayMenuOk = false;
+            } else {
+                RECT rr{};
+                int workMidY = (app.workRect.top + app.workRect.bottom) / 2;
+                if (!tm.isRecordingHotkey() || !GetWindowRect(tm.hwnd(), &rr) || rr.top >= workMidY) trayMenuOk = false;
+                // Plain 'Q' must be rejected inline and keep recorder open
+                SendMessageW(tm.hwnd(), WM_KEYDOWN, 'Q', 0);
+                if (!tm.isRecordingHotkey() || tm.recordingError().empty()) trayMenuOk = false;
+                // Occupied Alt+P (WM_SYSKEYDOWN with KF_ALTDOWN bit 29) must keep recorder open with error
+                SendMessageW(tm.hwnd(), WM_SYSKEYDOWN, 'P', static_cast<LPARAM>(1u << 29));
+                if (!tm.isRecordingHotkey() || tm.recordingError() != L"taken") trayMenuOk = false;
+                // Accepted F9 must close cleanly without firing cancel
+                SendMessageW(tm.hwnd(), WM_KEYDOWN, VK_F9, 0);
+                if (tm.isOpen() || acceptedHk != cat::HotkeySpec{0, VK_F9} || cancelCount != 0) trayMenuOk = false;
+            }
+            // Esc cancel
+            if (!tm.openHotkeyRecorder(hInst, center, app.workRect, app.dpiScale, true, L"F9", true, false, false,
+                                       [](const cat::HotkeySpec&) { return L""; },
+                                       [&]() { ++cancelCount; })) {
+                trayMenuOk = false;
+            } else {
+                SendMessageW(tm.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+                if (tm.isOpen() || cancelCount != 1) trayMenuOk = false;
+            }
+            // Focus-loss (WA_INACTIVE) cancel after open-grace
+            if (!tm.openHotkeyRecorder(hInst, center, app.workRect, app.dpiScale, true, L"F9", true, false, false,
+                                       [](const cat::HotkeySpec&) { return L""; },
+                                       [&]() { ++cancelCount; })) {
+                trayMenuOk = false;
+            } else {
+                tm.expireOpenGraceForTest();
+                SendMessageW(tm.hwnd(), WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
+                if (tm.isOpen() || cancelCount != 2) trayMenuOk = false;
+            }
+        }
         if (tm.isOpen() || tm.isSubOpen()) trayMenuOk = false;
         DWORD gdiM1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         DWORD usrM1 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
@@ -3979,11 +4650,60 @@ int runSelfTest(HINSTANCE hInst) {
         if (menuGdiDelta != 0 || menuUsrDelta != 0) trayMenuOk = false;
     }
 
+    // Verify Win32 RegisterHotKey lifecycle (default OFF, real register/conflict/unregister round-trip)
+    bool hotkeyOk = true;
+    {
+        if (app.pauseHotkeyEnabled != false || app.pauseHotkey != cat::kDefaultPauseHotkey) hotkeyOk = false;
+        if (!cat::isValidHotkey(cat::kDefaultPauseHotkey, false) ||
+            cat::isValidHotkey({0, 'Q'}, false) ||
+            cat::isValidHotkey({cat::kHotkeyModCmd, 'Q'}, false) ||
+            cat::isValidHotkey({cat::kHotkeyModAlt, VK_CAPITAL}, false) ||
+            cat::isValidHotkey({cat::kHotkeyModAlt, VK_PROCESSKEY}, false) ||
+            cat::isValidHotkey({cat::kHotkeyModAlt, VK_F4}, false) ||
+            cat::isValidHotkey({cat::kHotkeyModAlt, VK_TAB}, false) ||
+            cat::isValidHotkey({cat::kHotkeyModCtrl | cat::kHotkeyModAlt, VK_DELETE}, false) ||
+            !cat::isValidHotkey({0, VK_F12}, false) ||
+            cat::formatHotkeyWide(cat::kDefaultPauseHotkey) != L"Alt+Q") {
+            hotkeyOk = false;
+        }
+        WNDCLASSW hkc{};
+        hkc.lpfnWndProc = DefWindowProcW;
+        hkc.hInstance = hInst;
+        hkc.lpszClassName = L"CatCursorHkTestWnd";
+        RegisterClassW(&hkc);
+        HWND hkWnd1 = CreateWindowExW(0, hkc.lpszClassName, L"", 0, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+        HWND hkWnd2 = CreateWindowExW(0, hkc.lpszClassName, L"", 0, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+        if (!hkWnd1 || !hkWnd2) {
+            hotkeyOk = false;
+        } else {
+            App hkApp;
+            hkApp.selfTest = true;
+            hkApp.msgHwnd = hkWnd1;
+            cat::HotkeySpec uncommon{cat::kHotkeyModCtrl | cat::kHotkeyModAlt | cat::kHotkeyModShift, VK_F12};
+            // Occupy uncommon combo on hkWnd2 -> hkApp must detect conflict cleanly
+            bool occupied = (RegisterHotKey(hkWnd2, 99, App::winHotkeyMods(uncommon.mods), uncommon.key) != FALSE);
+            if (occupied) {
+                if (hkApp.registerHotkeySpec(uncommon) || hkApp.hotkeyRegistered) hotkeyOk = false;
+                UnregisterHotKey(hkWnd2, 99);
+            }
+            if (!hkApp.registerHotkeySpec(uncommon) || !hkApp.hotkeyRegistered || !hkApp.pauseHotkeyActive) hotkeyOk = false;
+            hkApp.suspendPauseHotkey();
+            if (hkApp.hotkeyRegistered || hkApp.pauseHotkeyActive) hotkeyOk = false;
+            hkApp.msgHwnd = nullptr;
+        }
+        if (hkWnd1) DestroyWindow(hkWnd1);
+        if (hkWnd2) DestroyWindow(hkWnd2);
+    }
+
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
+    bool passed = app.drawn && visible >= 100 && clickThrough && sleepTier == 2 && fsTestOk &&
+                  noTeleportOk && followSpeedOk && remapOk && yarnModeOk && yarnZOk && captureHideOk &&
+                  prefsOk && pawprintsOk && dizzyOk && funAnimsOk && displayChangeOk && textFadeOk &&
+                  trayMenuOk && hotkeyOk;
     std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
-    log << "status=ok"
+    log << (passed ? "status=ok" : "status=fail")
         << " sprite=" << app.catWin.width() << "x" << app.catWin.height()
         << " dpi=" << app.dpiScale
         << " visible_pixels=" << visible
@@ -4005,6 +4725,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " display_change_ok=" << (displayChangeOk ? "true" : "false")
         << " text_fade_ok=" << (textFadeOk ? "true" : "false")
         << " tray_menu_ok=" << (trayMenuOk ? "true" : "false")
+        << " hotkey_ok=" << (hotkeyOk ? "true" : "false")
         << " menu_gdi_delta=" << menuGdiDelta
         << " menu_user_delta=" << menuUsrDelta
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
@@ -4013,9 +4734,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " working_set_kb=" << (pmc.WorkingSetSize / 1024)
         << "\n";
 
-    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
-        !noTeleportOk || !followSpeedOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk || !pawprintsOk ||
-        !dizzyOk || !funAnimsOk || !displayChangeOk || !textFadeOk || !trayMenuOk) return 3;
+    if (!passed) return 3;
     return 0;
 }
 
@@ -4226,9 +4945,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         app.guardWaitThread = CreateThread(nullptr, 0, guardWatcherProc, &app, 0, nullptr);
     }
 
-    app.addTrayIcon();
-    app.clipListening = (AddClipboardFormatListener(app.msgHwnd) != FALSE);
-    SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
+    if (!app.addTrayIconWithRetry()) app.handleTrayUnavailable();
+    if (!app.closing) {
+        app.clipListening = (AddClipboardFormatListener(app.msgHwnd) != FALSE);
+        SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
+        app.syncPauseHotkeyRegistration();
+    }
 
     // High-resolution waitable timer (Windows 10 1803+ / Windows 11)
     app.waitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -4238,12 +4960,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     // Check if already in fullscreen/game at startup before hooking/replacing cursor
     app.autoPaused = app.autoPauseFullscreen ? isFullscreenOrGameActive() : false;
-    if (app.autoPaused) {
+    if (app.closing) {
+        // Tray icon unavailable: skip mouse hook and cursor swap; let WM_QUIT drain cleanly.
+    } else if (app.autoPaused) {
         app.suspended = true;
         app.updateTrayTip(app.trayTipSilent());
     } else {
         if (!app.installMouseHook()) {
             app.closing = true;
+            app.suspendPauseHotkey();
             KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
             app.removeTrayIcon();
             TerminateProcess(app.guardProc, 0);
@@ -4299,12 +5024,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     // Clean teardown & restore cursor
     app.closing = true;
+    app.suspendPauseHotkey();
     app.trayMenu.close();
     if (app.clipListening) { RemoveClipboardFormatListener(app.msgHwnd); app.clipListening = false; }
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     if (app.waitTimer) { CancelWaitableTimer(app.waitTimer); CloseHandle(app.waitTimer); }
     app.uninstallMouseHook();
-    app.restoreCursor();
+    app.restoreCursorForExit();
     cat::LaserCursor::cleanupCache();
     app.removeTrayIcon();
     app.clearPawprints(true);

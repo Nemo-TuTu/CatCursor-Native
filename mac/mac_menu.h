@@ -4,6 +4,8 @@
 
 #include "../src/app_version.h"
 #include "../src/canvas2d.h"
+#include "../src/hotkey.h"
+#include "mac_hotkey.h"
 
 #include <cmath>
 #include <cstdint>
@@ -46,6 +48,10 @@ enum TrayCmd : NSInteger {
     CMD_FOLLOW_RESET      = 1051,
     CMD_FOLLOW_CLASSIC    = 1053,
     CMD_CHECK_UPDATES     = 1055,
+    CMD_OPEN_REPO         = 1056,
+    CMD_HOTKEY_TOGGLE     = 1057,
+    CMD_HOTKEY_EDIT       = 1058,
+    CMD_HOTKEY_RESET      = 1059,
     CMD_TOGGLE            = 1020,
     CMD_EXIT              = 1021,
 };
@@ -69,6 +75,9 @@ struct TrayMenuState {
     bool autoStart = false;
     bool userPaused = false;
     bool autoPaused = false;
+    bool pauseHotkeyEnabled = false;
+    bool pauseHotkeyActive = false;
+    cat::HotkeySpec pauseHotkey = cat::kDefaultPauseHotkey;
     bool eventTapActive = false;
     double liveFps = 0.0;
     double worstMs = 0.0;
@@ -282,14 +291,47 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
         makeItem(@"English",                           catmac::CMD_LANG_EN,   self, st.langMode == 2),
         [NSMenuItem separatorItem],
         makeItem(updTitle, catmac::CMD_CHECK_UPDATES, self, NO),
+        makeItem(en ? @"GitHub Repository" : @"项目主页 (GitHub)", catmac::CMD_OPEN_REPO, self, NO),
     ])];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    // Group 3: Pause/Resume + Quit
+    // Group 3: Pause/Resume (with native shortcut glyph when active) + Pause Shortcut submenu + Quit
     NSString* pauseTitle = st.userPaused ? (en ? @"Resume Cat" : @"恢复猫猫")
                                          : (en ? @"Pause Cat"  : @"暂停猫猫");
-    [menu addItem:makeItem(pauseTitle, catmac::CMD_TOGGLE, self, NO)];
+    NSMenuItem* pauseItem = makeItem(pauseTitle, catmac::CMD_TOGGLE, self, NO);
+    if (st.pauseHotkeyEnabled && st.pauseHotkeyActive) {
+        NSString* keyEq = nil;
+        NSEventModifierFlags modMask = 0;
+        if (catmac::hotkeyToMenuEquivalent(st.pauseHotkey, &keyEq, modMask) && keyEq) {
+            pauseItem.keyEquivalent = keyEq;
+            pauseItem.keyEquivalentModifierMask = modMask;
+        }
+    }
+    [menu addItem:pauseItem];
+
+    {
+        std::string hkDispUtf8 = cat::formatHotkeyUtf8(st.pauseHotkey, true);
+        NSString* hkDisp = [NSString stringWithUTF8String:hkDispUtf8.c_str()] ?: @"⌥Q";
+        std::string defDispUtf8 = cat::formatHotkeyUtf8(cat::kDefaultPauseHotkey, true);
+        NSString* defDisp = [NSString stringWithUTF8String:defDispUtf8.c_str()] ?: @"⌥Q";
+        NSString* hkToggleTitle = nil;
+        if (st.pauseHotkeyEnabled && !st.pauseHotkeyActive) {
+            hkToggleTitle = en ? [NSString stringWithFormat:@"Enable Shortcut (%@ · Taken)", hkDisp]
+                               : [NSString stringWithFormat:@"启用快捷键 (%@ · 已被占用)", hkDisp];
+        } else {
+            hkToggleTitle = en ? [NSString stringWithFormat:@"Enable Shortcut (%@)", hkDisp]
+                               : [NSString stringWithFormat:@"启用快捷键 (%@)", hkDisp];
+        }
+        NSString* hkResetTitle = en ? [NSString stringWithFormat:@"Reset to Default (%@)", defDisp]
+                                    : [NSString stringWithFormat:@"恢复默认 (%@)", defDisp];
+        [menu addItem:makeSubmenu(en ? @"Pause Shortcut" : @"暂停快捷键", @[
+            makeItem(hkToggleTitle, catmac::CMD_HOTKEY_TOGGLE, self, st.pauseHotkeyEnabled),
+            makeItem(en ? @"Customize Shortcut…" : @"自定义快捷键…", catmac::CMD_HOTKEY_EDIT, self, NO),
+            makeItem(hkResetTitle, catmac::CMD_HOTKEY_RESET, self, NO),
+        ])];
+    }
+
     [menu addItem:makeItem(en ? @"Quit" : @"退出", catmac::CMD_EXIT, self, NO)];
 }
 

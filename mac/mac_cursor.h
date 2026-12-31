@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 
 #include "../src/canvas2d.h"
+#include "../src/cursor_shape.h"
 #include "../src/laser.h"
 #include "mac_sprite.h"
 
@@ -111,12 +112,16 @@ public:
                     return st;
                 }
             }
-            // Fallback heuristic for third-party / Electron / Chrome diagonal resize cursors
-            // and macOS spinning beachball (wait cursor):
-            // Spinning wait cursor is a small square (~16..24pt) centered hotspot with vivid rainbow colors.
+            // Fallback heuristic for third-party / Electron / Chrome / WPS / Excel custom cursors:
+            // 1) Spinning wait cursor ("beachball") is a small square with centered hotspot & vivid rainbow colors.
             if (curSig.w >= 14 && curSig.w <= 36 && std::abs(curSig.w - curSig.h) <= 2 &&
                 std::abs(curSig.hx * 2 - curSig.w) <= 3 && std::abs(curSig.hy * 2 - curSig.h) <= 3) {
                 st.isBusy = isRainbowWaitCursor(cur.image);
+            }
+            // 2) Custom spreadsheet cell crosshairs (thick white '+' in WPS/Excel/Numbers/Calc, thin '+' fill handle)
+            //    and custom-drawn I-Beam cursors (Qt/WPS, Electron, Office, IDEs).
+            if (!st.isBusy && isCustomTextOrSpreadsheetCursor(cur)) {
+                st.isText = true;
             }
         }
         lastState_ = st;
@@ -124,6 +129,36 @@ public:
     }
 
     void invalidate() { lastSeed_ = -999999; }
+
+    // Exposed for --self-test verification on system & custom NSCursors.
+    static bool isCustomTextOrSpreadsheetCursor(NSCursor* cur) {
+        if (!cur || !cur.image) return false;
+        NSSize sz = cur.image.size;
+        if (sz.width < 6.0 || sz.height < 6.0 || sz.width > 128.0 || sz.height > 128.0) return false;
+        CGImageRef cg = [cur.image CGImageForProposedRect:nullptr context:nil hints:nil];
+        if (!cg) return false;
+
+        double maxDim = std::max(sz.width, sz.height);
+        double scale = 32.0 / maxDim;
+        int dstW = std::clamp(static_cast<int>(std::lround(sz.width * scale)), 1, 32);
+        int dstH = std::clamp(static_cast<int>(std::lround(sz.height * scale)), 1, 32);
+
+        uint32_t buf[32 * 32]{};
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                          static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+        CGContextRef ctx = CGBitmapContextCreate(buf, dstW, dstH, 8, dstW * 4, cs, bi);
+        CGColorSpaceRelease(cs);
+        if (!ctx) return false;
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, dstW, dstH), cg);
+        CGContextRelease(ctx);
+
+        NSPoint hp = cur.hotSpot;
+        double hx = hp.x * (static_cast<double>(dstW) / sz.width);
+        double hy = hp.y * (static_cast<double>(dstH) / sz.height);
+        return cat::isTextOrSpreadsheetCursorPixels(buf, dstW, dstH, hx, hy);
+    }
 
 private:
     struct Sig {
@@ -238,6 +273,7 @@ private:
 
             addText([NSCursor IBeamCursor]);
             addText([NSCursor IBeamCursorForVerticalLayout]);
+            addText([NSCursor crosshairCursor]);
 
             addResize([NSCursor resizeLeftRightCursor], 2);
             addResize([NSCursor resizeLeftCursor], 2);

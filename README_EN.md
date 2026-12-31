@@ -19,7 +19,7 @@ Inspired by [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor
 
 ## Architecture & Performance Comparison
 
-Windows and macOS share the exact same **pure C++20 software rendering pipeline and 22-clip state machine** (`canvas2d.h`, `cat_pose.h`, `cat_clips.h`, `cat_rig.h`, `cat_controller.h`, `yarn.h`, `laser.h`):
+Windows and macOS share the exact same **pure C++20 software rendering pipeline and 22-clip state machine** (`canvas2d.h`, `cat_pose.h`, `cat_clips.h`, `cat_rig.h`, `cat_controller.h`, `yarn.h`, `laser.h`, `hotkey.h`, `cursor_shape.h`):
 
 | Metric | Original (C# WPF + WebView2) | CatCursor Native · Windows (Win32) | CatCursor Native · macOS Universal (Cocoa) |
 | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
 
 1. **Windows**: Unzip `CatCursor-Windows-x64.zip` and double-click `CatCursor.exe`. A minimalist cat icon appears in the system tray (double-click to pause/resume, right-click for the menu).
 2. **macOS**: Unzip `CatCursor-macOS-Universal.zip` and double-click `CatCursor.app` (or move it to `/Applications`). A template cat icon appears in the top menu bar — works out of the box with **zero extra macOS permissions required**.
-3. **Tray / Menu Bar Settings** (compact 8-row main menu with clean 2-level cascades: native Windows 11 DWM Acrylic flyout with Win10/7 frosted fallback; native macOS `NSStatusBar` `NSMenu`; releases buffers on close for **0 MiB VRAM**):
+3. **Tray / Menu Bar Settings** (compact 9-row main menu with clean 2-level cascades: native Windows 11 DWM Acrylic flyout with Win10/7 frosted fallback; native macOS `NSStatusBar` `NSMenu`; releases buffers on close for **0 MiB VRAM**):
    - **Cat Coat (submenu)**: **Black / Orange / Calico / Jianzhou** (default: Calico).
    - **Cat Size (submenu)**: **Small / Medium / Large**.
    - **Opacity (submenu)**: Continuous **20%–100% live-preview slider** + `Reset to 100%` action, acting as a global ceiling for both the cat and yarn ball (automatically persisted).
@@ -50,13 +50,14 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
      - **Playful Animations** (default on): Enables all zero-overhead easter-egg animations (loading spinner, triple-click/wake meow, pounce butt-wiggle, big stretch, screen-edge upright wall stretch, head shake, paw grooming & tail chase, Copy note carry / Paste toss, taskbar/Dock edge perch, head-boop startle).
      - **Pink Paw Pads** (default on): Displays coat-matched 3D pink paw pads when lifting paws, swatting, or rolling belly-up; toggle off anytime for minimalist solid paws.
      - **Walking Pawprints** (default off): Leaves delicate translucent pink blossom pawprints on the desktop at each real footstep touchdown and softly fades them out (zero overhead when off).
-     - **Auto-Fade on Text Select** (default on): Gently fades the cat to ~49% over I-beam text areas, **~31% while actively typing (zero keyboard hook, compatible with Windows "Hide pointer while typing")**, ~23% while drag-selecting text (hiding the yarn ball), and dynamically **yields behind IME candidate bars** (macOS Apple Pinyin/SCIM, Sogou, WeType, Squirrel; Windows Sogou, WeType, Weasel, iFlyIME, QQ/Baidu, TSF) while fading to ~12% on overlap.
+     - **Auto-Fade on Text Select** (default on): Gently fades the cat to ~49% over I-beam text areas, **spreadsheet cell crosshairs (WPS, Excel, Numbers, LibreOffice Calc)**, and custom app-drawn text cursors; **~31% while actively typing (zero keyboard hook, compatible with Windows "Hide pointer while typing")**; ~23% while drag-selecting text or spreadsheet cells (hiding the yarn ball); and dynamically **yields behind IME candidate bars** (macOS Apple Pinyin/SCIM, Sogou, WeType, Squirrel; Windows Sogou, WeType, Weasel, iFlyIME, QQ/Baidu, TSF) while fading to ~12% on overlap.
      - **Hide from Screen Capture** (default off): Uses Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `NSWindowSharingNone` so the cat, yarn ball, and menu stay visible to your eyes but invisible in screenshots, OBS recordings, and screen sharing.
      - **Launch at Startup / Login** (default off): Registers a per-user entry (`HKCU\...\CurrentVersion\Run\CatCursor` on Windows; `~/Library/LaunchAgents/com.catcursor.native.plist` on macOS) and cleans it up when toggled off.
      - **Language / 语言**: `Auto (System)` (Simplified Chinese on Chinese OS, English on all others) / `简体中文` / `English`.
      - **Check for Updates**: Displays the current version and checks GitHub Releases on demand with zero background network activity or idle memory overhead.
-   - **Bottom Actions**: **Pause Cat / Resume Cat** and **Exit / Quit**.
-4. **Portable Persistence**: Settings are saved in `preferences.txt` beside the app, with an automatic OS-native fallback (`HKCU\Software\CatCursor` on Windows / `NSUserDefaults` on macOS) so preferences persist even from read-only folders.
+     - **GitHub Repository**: Opens the project's GitHub repository in your browser.
+   - **Bottom Actions**: **Pause Cat / Resume Cat** (shows active shortcut on the right when enabled), **Pause Shortcut** submenu (off by default — toggle, native frosted/Acrylic custom key recorder, and reset to default; zero keyboard hooks, zero macOS permissions, Windows IME-friendly), and **Exit / Quit**.
+4. **Portable Persistence**: Settings are saved atomically (`.tmp` + flush + replace) to `preferences.txt` beside the app, with an automatic OS-native fallback (`HKCU\Software\CatCursor` on Windows / `NSUserDefaults` on macOS) so preferences persist even from read-only folders.
 
 ---
 

@@ -2,6 +2,7 @@
 
 #include "app_version.h"
 #include "canvas2d.h"
+#include "hotkey.h"
 #include <windows.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
@@ -48,13 +49,18 @@ public:
         bool autoStart = false;
         bool userPaused = false;
         bool autoPaused = false;
+        bool pauseHotkeyEnabled = false;
+        bool pauseHotkeyActive = false;
+        std::wstring pauseHotkey = L"Alt+Q";
         double liveFps = 0.0;
     };
 
-    using ActionCallback      = std::function<void(UINT cmdId, bool closeAfter)>;
-    using OpacityCallback     = std::function<void(int pct, bool saveNow)>;
-    using FollowSpeedCallback = std::function<void(int speedVal, bool saveNow)>;
-    using StateGetter         = std::function<State()>;
+    using ActionCallback       = std::function<void(UINT cmdId, bool closeAfter)>;
+    using OpacityCallback      = std::function<void(int pct, bool saveNow)>;
+    using FollowSpeedCallback  = std::function<void(int speedVal, bool saveNow)>;
+    using HotkeyAcceptCallback = std::function<std::wstring(const HotkeySpec&)>;
+    using HotkeyCancelCallback = std::function<void()>;
+    using StateGetter          = std::function<State()>;
 
     struct CmdIds {
         UINT coatBlack, coatOrange, coatCalico, coatJianzhou;
@@ -63,9 +69,11 @@ public:
         UINT curCatnip, curLaserDot, curDot, curNative;
         UINT yarnHideFile, yarnAlways, yarnOff;
         UINT followReset, followClassic;
+        UINT hotkeyToggle, hotkeyEdit, hotkeyReset;
         UINT fpsAuto, fps60, fps30;
         UINT langAuto, langZh, langEn;
         UINT autoFs, funAnims, pawPads, pawprints, textFade, hideCapture, autoStart;
+        UINT openRepo;
         UINT checkUpdates;
         UINT togglePause, exitApp;
     };
@@ -76,6 +84,9 @@ public:
     HWND subHwnd() const { return subSurf_.hwnd; }
     bool isOpen() const { return mainSurf_.hwnd != nullptr && IsWindow(mainSurf_.hwnd); }
     bool isSubOpen() const { return subSurf_.hwnd != nullptr && IsWindow(subSurf_.hwnd); }
+    bool isRecordingHotkey() const { return isOpen() && recordingHotkey_; }
+    const std::wstring& recordingError() const { return recordingError_; }
+    void expireOpenGraceForTest() { openedAtMs_ = 0; }
 
     bool containsScreenPoint(POINT pt) const {
         auto inHwnd = [&](HWND h) {
@@ -136,6 +147,16 @@ public:
 
     void close() {
         bool wasOpen = (mainSurf_.hwnd != nullptr || subSurf_.hwnd != nullptr);
+        bool fireHotkeyCancel = recordingHotkey_ && !recordingAccepted_;
+        HotkeyCancelCallback cancelCb = std::move(onHotkeyCancel_);
+        onHotkeyAccept_ = nullptr;
+        onHotkeyCancel_ = nullptr;
+        recordingHotkey_ = false;
+        recordingAccepted_ = false;
+        recordingError_.clear();
+        recordingModPreview_.clear();
+        recordingCurrentLabel_.clear();
+
         if (wasOpen && opacityDirty_ && onOpacity_) {
             opacityDirty_ = false;
             int finalOp = getState_ ? getState_().opacityPct : 100;
@@ -160,6 +181,9 @@ public:
         reclaimPosted_ = false;
         if (wasOpen) {
             SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        }
+        if (fireHotkeyCancel && cancelCb) {
+            cancelCb();
         }
     }
 
@@ -212,7 +236,7 @@ public:
         State st = getState_ ? getState_() : State{};
         bool tryNative = hasWin11DwmAcrylic();
         padDip_ = tryNative ? 0.0 : FALLBACK_SHADOW_PAD;
-        buildMainLayout(st.isEnglish);
+        buildMainLayout(st);
 
         int physW = std::max(64, static_cast<int>(std::lround((mainCardW_ + padDip_ * 2.0) * dpi_)));
         int physH = std::max(64, static_cast<int>(std::lround((mainCardH_ + padDip_ * 2.0) * dpi_)));
@@ -220,29 +244,9 @@ public:
         int cardPhysH = static_cast<int>(std::lround(mainCardH_ * dpi_));
         int padPhys   = static_cast<int>(std::lround(padDip_ * dpi_));
 
-        int margin = static_cast<int>(std::lround(8.0 * dpi_));
-        int gap = static_cast<int>(std::lround(8.0 * dpi_));
-        int cardLeft = anchorPt.x - cardPhysW / 2;
-        cardLeft = std::clamp(cardLeft, static_cast<int>(workRect_.left) + margin,
-                              std::max(static_cast<int>(workRect_.left) + margin,
-                                       static_cast<int>(workRect_.right) - cardPhysW - margin));
-
-        // Open BELOW cursor when triggered from a top-anchored bar (e.g. MyDockFinder top bar or top taskbar),
-        // and ABOVE cursor when triggered from a bottom-anchored taskbar (standard Windows 11/10).
-        int workMidY = (static_cast<int>(workRect_.top) + static_cast<int>(workRect_.bottom)) / 2;
-        int cardTop = 0;
-        if (anchorPt.y < workMidY) {
-            cardTop = std::max(static_cast<int>(workRect_.top) + margin, static_cast<int>(anchorPt.y) + gap);
-        } else {
-            cardTop = static_cast<int>(anchorPt.y) - cardPhysH - gap;
-            if (cardTop < workRect_.top + margin) {
-                cardTop = std::max(static_cast<int>(workRect_.top) + margin, static_cast<int>(anchorPt.y) + gap);
-            }
-        }
-        if (cardTop + cardPhysH > workRect_.bottom - margin) {
-            cardTop = std::max(static_cast<int>(workRect_.top) + margin,
-                               static_cast<int>(workRect_.bottom) - cardPhysH - margin);
-        }
+        POINT cardOrg = computeCardOrigin(anchorPt, cardPhysW, cardPhysH);
+        int cardLeft = cardOrg.x;
+        int cardTop  = cardOrg.y;
 
         mainSurf_.winX = cardLeft - padPhys;
         mainSurf_.winY = cardTop - padPhys;
@@ -268,7 +272,7 @@ public:
         if (!tryNative) {
             useNativeAcrylic_ = false;
             padDip_ = FALLBACK_SHADOW_PAD;
-            buildMainLayout(st.isEnglish);
+            buildMainLayout(st);
             physW = std::max(64, static_cast<int>(std::lround((mainCardW_ + padDip_ * 2.0) * dpi_)));
             physH = std::max(64, static_cast<int>(std::lround((mainCardH_ + padDip_ * 2.0) * dpi_)));
             padPhys = static_cast<int>(std::lround(padDip_ * dpi_));
@@ -310,6 +314,115 @@ public:
         return true;
     }
 
+    // Lightweight inline Fluent/Acrylic hotkey recorder panel (created on-demand, zero hooks, zero leaks).
+    bool openHotkeyRecorder(HINSTANCE hInst, POINT anchorPt, const RECT& workRect, double dpiScale,
+                            bool isEnglish, const std::wstring& currentLabel, bool currentlyEnabled,
+                            bool excludeCapture, bool showVisible,
+                            HotkeyAcceptCallback onAccept, HotkeyCancelCallback onCancel) {
+        close();
+        dismissedByTrayMs_ = 0;
+        hInst_ = hInst;
+        excludeCapture_ = excludeCapture;
+        showVisible_ = showVisible;
+        workRect_ = workRect;
+        dpi_ = std::clamp(dpiScale, 1.0, 3.0);
+        darkTheme_ = isSystemDarkMode();
+
+        recordingHotkey_ = true;
+        recordingAccepted_ = false;
+        recordingEnglish_ = isEnglish;
+        recordingCurrentlyEnabled_ = currentlyEnabled;
+        recordingCurrentLabel_ = currentLabel.empty() ? L"Alt+Q" : currentLabel;
+        recordingError_.clear();
+        recordingModPreview_.clear();
+        onHotkeyAccept_ = std::move(onAccept);
+        onHotkeyCancel_ = std::move(onCancel);
+
+        ensureWindowClass(hInst);
+
+        bool tryNative = hasWin11DwmAcrylic();
+        padDip_ = tryNative ? 0.0 : FALLBACK_SHADOW_PAD;
+        mainCardW_ = 356.0;
+        mainCardH_ = 166.0;
+
+        int cardPhysW = static_cast<int>(std::lround(mainCardW_ * dpi_));
+        int cardPhysH = static_cast<int>(std::lround(mainCardH_ * dpi_));
+        int padPhys   = static_cast<int>(std::lround(padDip_ * dpi_));
+        int physW     = std::max(64, static_cast<int>(std::lround((mainCardW_ + padDip_ * 2.0) * dpi_)));
+        int physH     = std::max(64, static_cast<int>(std::lround((mainCardH_ + padDip_ * 2.0) * dpi_)));
+        POINT cardOrg = computeCardOrigin(anchorPt, cardPhysW, cardPhysH);
+
+        mainSurf_.winX = cardOrg.x - padPhys;
+        mainSurf_.winY = cardOrg.y - padPhys;
+        mainSurf_.physW = physW;
+        mainSurf_.physH = physH;
+        mainSurf_.isSub = false;
+
+        if (tryNative) {
+            mainSurf_.hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                kClassName, L"CatCursorHotkeyRecorder",
+                WS_POPUP,
+                mainSurf_.winX, mainSurf_.winY, physW, physH,
+                nullptr, nullptr, hInst, this);
+            if (mainSurf_.hwnd && applyWin11Acrylic(mainSurf_.hwnd, darkTheme_)) {
+                useNativeAcrylic_ = true;
+            } else {
+                if (mainSurf_.hwnd) { HWND h = mainSurf_.hwnd; mainSurf_.hwnd = nullptr; DestroyWindow(h); }
+                tryNative = false;
+            }
+        }
+
+        if (!tryNative) {
+            useNativeAcrylic_ = false;
+            padDip_ = FALLBACK_SHADOW_PAD;
+            padPhys = static_cast<int>(std::lround(padDip_ * dpi_));
+            physW   = std::max(64, static_cast<int>(std::lround((mainCardW_ + padDip_ * 2.0) * dpi_)));
+            physH   = std::max(64, static_cast<int>(std::lround((mainCardH_ + padDip_ * 2.0) * dpi_)));
+            mainSurf_.winX = cardOrg.x - padPhys;
+            mainSurf_.winY = cardOrg.y - padPhys;
+            mainSurf_.physW = physW;
+            mainSurf_.physH = physH;
+            mainSurf_.hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                kClassName, L"CatCursorHotkeyRecorder",
+                WS_POPUP,
+                mainSurf_.winX, mainSurf_.winY, physW, physH,
+                nullptr, nullptr, hInst, this);
+            if (!mainSurf_.hwnd) {
+                recordingHotkey_ = false;
+                onHotkeyAccept_ = nullptr;
+                onHotkeyCancel_ = nullptr;
+                close();
+                return false;
+            }
+        }
+
+        if (!createSharedResources(mainSurf_.hwnd) || !createSurfaceBuffers(mainSurf_, physW, physH)) {
+            recordingHotkey_ = false;
+            onHotkeyAccept_ = nullptr;
+            onHotkeyCancel_ = nullptr;
+            close();
+            return false;
+        }
+        if (excludeCapture_) {
+            SetWindowDisplayAffinity(mainSurf_.hwnd, 0x00000011u);
+        }
+
+        renderRecordingAndPresent();
+        openedAtMs_ = GetTickCount64();
+        reclaimPosted_ = false;
+        if (showVisible_) {
+            ShowWindow(mainSurf_.hwnd, SW_SHOW);
+            activateForeground(mainSurf_.hwnd);
+            if (useNativeAcrylic_) {
+                InvalidateRect(mainSurf_.hwnd, nullptr, FALSE);
+                UpdateWindow(mainSurf_.hwnd);
+            }
+        }
+        return true;
+    }
+
     // Offline preview renderer: composites BOTH the main MenuFlyout AND an open left-cascading submenu
     // (matching TranslucentTB's exact layout!) onto a clean dark or light backdrop for visual verification.
     bool renderPreview(const State& st, const CmdIds& ids, double dpiScale, bool darkBg,
@@ -320,11 +433,11 @@ public:
         useNativeAcrylic_ = false;
         padDip_ = FALLBACK_SHADOW_PAD;
 
-        buildMainLayout(st.isEnglish);
+        buildMainLayout(st);
         openSubIdx_ = previewSubIdx;
         mainHover_ = findMainRowForSub(previewSubIdx);
         subHover_ = -1;
-        buildSubLayout(openSubIdx_, st.isEnglish);
+        buildSubLayout(openSubIdx_, st);
 
         int mainW = std::max(64, static_cast<int>(std::lround((mainCardW_ + padDip_ * 2.0) * dpi_)));
         int mainH = std::max(64, static_cast<int>(std::lround((mainCardH_ + padDip_ * 2.0) * dpi_)));
@@ -427,6 +540,7 @@ private:
         Interact,
         Settings,
         Pause,
+        Keyboard,
         Exit
     };
 
@@ -643,7 +757,12 @@ private:
                 }
                 return 0;
             case WM_KEYDOWN:
-                if (wp == VK_ESCAPE) {
+            case WM_SYSKEYDOWN:
+                if (!isSub && recordingHotkey_) {
+                    handleRecordingKeyDown(msg, wp, lp);
+                    return 0;
+                }
+                if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
                     if (isSubOpen()) {
                         closeSubmenu();
                         openSubIdx_ = -1;
@@ -654,7 +773,21 @@ private:
                     return 0;
                 }
                 break;
+            case WM_KEYUP:
+            case WM_SYSKEYUP:
+                if (!isSub && recordingHotkey_) {
+                    updateRecordingModPreview(false);
+                    return 0;
+                }
+                break;
+            case WM_CHAR:
+            case WM_SYSCHAR:
+                if (!isSub && recordingHotkey_) {
+                    return 0; // suppress system bell on Alt+key while recording
+                }
+                break;
             case WM_MOUSEMOVE: {
+                if (!isSub && recordingHotkey_) return 0;
                 double dx = static_cast<short>(LOWORD(lp)) / dpi_;
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
                 if (isSub) {
@@ -718,6 +851,13 @@ private:
             case WM_LBUTTONDOWN: {
                 double dx = static_cast<short>(LOWORD(lp)) / dpi_;
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
+                if (!isSub && recordingHotkey_) {
+                    if (dx < padDip_ || dx > padDip_ + mainCardW_ ||
+                        dy < padDip_ || dy > padDip_ + mainCardH_) {
+                        close();
+                    }
+                    return 0;
+                }
                 if (isSub) {
                     int idx = hitTest(subItems_, dx, dy);
                     if (idx >= 0) {
@@ -751,6 +891,7 @@ private:
                 return 0;
             }
             case WM_LBUTTONUP: {
+                if (!isSub && recordingHotkey_) return 0;
                 double dx = static_cast<short>(LOWORD(lp)) / dpi_;
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
                 if (isSub) {
@@ -836,11 +977,116 @@ private:
         return -1;
     }
 
-    void buildMainLayout(bool isEnglish) {
+    POINT computeCardOrigin(POINT anchorPt, int cardPhysW, int cardPhysH) const {
+        int margin = static_cast<int>(std::lround(8.0 * dpi_));
+        int gap = static_cast<int>(std::lround(8.0 * dpi_));
+        int cardLeft = anchorPt.x - cardPhysW / 2;
+        cardLeft = std::clamp(cardLeft, static_cast<int>(workRect_.left) + margin,
+                              std::max(static_cast<int>(workRect_.left) + margin,
+                                       static_cast<int>(workRect_.right) - cardPhysW - margin));
+
+        // Open BELOW cursor when triggered from a top-anchored bar (e.g. MyDockFinder top bar or top taskbar),
+        // and ABOVE cursor when triggered from a bottom-anchored taskbar (standard Windows 11/10).
+        int workMidY = (static_cast<int>(workRect_.top) + static_cast<int>(workRect_.bottom)) / 2;
+        int cardTop = 0;
+        if (anchorPt.y < workMidY) {
+            cardTop = std::max(static_cast<int>(workRect_.top) + margin, static_cast<int>(anchorPt.y) + gap);
+        } else {
+            cardTop = static_cast<int>(anchorPt.y) - cardPhysH - gap;
+            if (cardTop < workRect_.top + margin) {
+                cardTop = std::max(static_cast<int>(workRect_.top) + margin, static_cast<int>(anchorPt.y) + gap);
+            }
+        }
+        if (cardTop + cardPhysH > workRect_.bottom - margin) {
+            cardTop = std::max(static_cast<int>(workRect_.top) + margin,
+                               static_cast<int>(workRect_.bottom) - cardPhysH - margin);
+        }
+        return {cardLeft, cardTop};
+    }
+
+    void updateRecordingModPreview(bool altFromLparam) {
+        std::wstring prev;
+        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) prev += L"Ctrl+";
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0 || altFromLparam) prev += L"Alt+";
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) prev += L"Shift+";
+        if (!prev.empty()) prev += L"\u2026";
+        if (prev != recordingModPreview_) {
+            recordingModPreview_ = std::move(prev);
+            if (isOpen()) renderRecordingAndPresent();
+        }
+    }
+
+    void handleRecordingKeyDown(UINT msg, WPARAM wp, LPARAM lp) {
+        if (!recordingHotkey_) return;
+        uint16_t vk = static_cast<uint16_t>(wp & 0xFFFFu);
+        uint32_t lpFlags = static_cast<uint32_t>(lp);
+        // When Windows Chinese IME is active, WM_KEYDOWN may deliver VK_PROCESSKEY (0xE5);
+        // recover the underlying virtual key directly from the hardware scan code in lParam bits 16..23.
+        if (vk == VK_PROCESSKEY) {
+            UINT sc = (lpFlags >> 16) & 0xFFu;
+            UINT mapped = MapVirtualKeyW(sc, MAPVK_VSC_TO_VK);
+            if (mapped != 0 && mapped <= 0xFEu) {
+                vk = static_cast<uint16_t>(mapped);
+            }
+        }
+        bool altDown = ((GetKeyState(VK_MENU) & 0x8000) != 0) ||
+                       (msg == WM_SYSKEYDOWN && ((lpFlags & (1u << 29)) != 0));
+        if (vk == VK_ESCAPE) {
+            close();
+            return;
+        }
+        if (isModifierKey(vk)) {
+            updateRecordingModPreview(altDown || vk == VK_MENU);
+            return;
+        }
+        if ((lpFlags & 0x40000000u) != 0) return; // ignore auto-repeat
+
+        bool winDown = ((GetKeyState(VK_LWIN) & 0x8000) != 0) || ((GetKeyState(VK_RWIN) & 0x8000) != 0);
+        if (winDown) {
+            recordingError_ = recordingEnglish_
+                ? L"Win key shortcuts are reserved by Windows; use Ctrl / Alt / Shift."
+                : L"Win 组合键由系统保留，请改用 Ctrl / Alt / Shift";
+            renderRecordingAndPresent();
+            return;
+        }
+
+        uint32_t mods = 0;
+        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) mods |= kHotkeyModCtrl;
+        if (altDown) mods |= kHotkeyModAlt;
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) mods |= kHotkeyModShift;
+
+        HotkeySpec hk{mods, vk};
+        if (!isValidHotkey(hk, false)) {
+            recordingError_ = recordingEnglish_
+                ? L"Use Ctrl / Alt / Shift + key, or a function key (e.g. F1\u2013F12)."
+                : L"需搭配 Ctrl / Alt / Shift + 普通键，或单按功能键（如 F1\u2013F12）";
+            renderRecordingAndPresent();
+            return;
+        }
+
+        if (onHotkeyAccept_) {
+            std::wstring err = onHotkeyAccept_(hk);
+            if (err.empty()) {
+                recordingAccepted_ = true;
+                close();
+            } else {
+                recordingError_ = std::move(err);
+                renderRecordingAndPresent();
+            }
+        }
+    }
+
+    void buildMainLayout(const State& st) {
         mainItems_.clear();
         mainDividers_.clear();
 
-        mainCardW_ = isEnglish ? 204.0 : 184.0;
+        mainCardW_ = st.isEnglish ? 204.0 : 184.0;
+        if (st.pauseHotkeyEnabled && st.pauseHotkeyActive && !st.pauseHotkey.empty()) {
+            double pauseLblW = st.isEnglish ? 82.0 : 62.0;
+            double hintW = std::min(170.0, static_cast<double>(st.pauseHotkey.size()) * 7.2 + 10.0);
+            double needW = 34.0 + pauseLblW + 14.0 + hintW + 12.0 + PAD_H * 2.0;
+            mainCardW_ = std::max(mainCardW_, std::min(needW, 310.0));
+        }
         const double ox = padDip_;
         const double oy = padDip_;
         const double itemX = ox + PAD_H;
@@ -872,15 +1118,17 @@ private:
 
         addDiv();
 
-        // Group 3: Pause + Exit
-        addRow(RowKind::Action,  IconId::Pause, ids_.togglePause, 0, -1, true, L"暂停猫猫", L"Pause Cat");
-        addRow(RowKind::Action,  IconId::Exit,  ids_.exitApp,     1, -1, true, L"退出",     L"Exit");
+        // Group 3: Pause + Pause Shortcut + Exit
+        addRow(RowKind::Action,  IconId::Pause,    ids_.togglePause, 0, -1, true,  L"暂停猫猫",   L"Pause Cat");
+        addRow(RowKind::Submenu, IconId::Keyboard, 0,                0,  8, false, L"暂停快捷键", L"Pause Shortcut");
+        addRow(RowKind::Action,  IconId::Exit,     ids_.exitApp,     1, -1, true,  L"退出",       L"Exit");
 
         y += PAD_V;
         mainCardH_ = y - oy;
     }
 
-    void buildSubLayout(int subIdx, bool isEnglish) {
+    void buildSubLayout(int subIdx, const State& st) {
+        const bool isEnglish = st.isEnglish;
         subItems_.clear();
         subDividers_.clear();
 
@@ -921,6 +1169,25 @@ private:
             addRadio(ids_.yarnHideFile, 1, 3, L"拖动文件时隐藏", L"Hide on File Drag");
             addRadio(ids_.yarnAlways,   0, 3, L"始终显示",       L"Always Show");
             addRadio(ids_.yarnOff,      2, 3, L"仅伸爪推动",     L"Off (Push Pose Only)");
+            finishSub(wDip);
+            return;
+        }
+
+        if (subIdx == 8) {
+            // Compact submenu right beside Pause/Resume: Global Pause Shortcut toggle / customize / reset
+            double hkChars = static_cast<double>(st.pauseHotkey.empty() ? 5 : st.pauseHotkey.size());
+            bool taken = st.pauseHotkeyEnabled && !st.pauseHotkeyActive;
+            double needHkW = (isEnglish ? 136.0 : 112.0) + hkChars * 7.2 +
+                             (taken ? (isEnglish ? 48.0 : 64.0) : 0.0) + 46.0;
+            double wDip = std::clamp(std::max(isEnglish ? 204.0 : 186.0, needHkW), 186.0, 326.0);
+            double itemX = ox + PAD_H;
+            double itemW = wDip - PAD_H * 2.0;
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Toggle, IconId::None, ids_.hotkeyToggle, 7, -1, true, L"", L""});
+            y += ROW_H;
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Action, IconId::None, ids_.hotkeyEdit,   4, -1, true, L"自定义快捷键…", L"Customize Shortcut…"});
+            y += ROW_H;
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Action, IconId::None, ids_.hotkeyReset,  5, -1, true, L"", L""});
+            y += ROW_H;
             finishSub(wDip);
             return;
         }
@@ -966,6 +1233,8 @@ private:
             addRadio(ids_.langEn,   2, 5, L"English",  L"English");
             addDiv();
             subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Action, IconId::None, ids_.checkUpdates, 2, -1, true, L"", L""});
+            y += ROW_H;
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Action, IconId::None, ids_.openRepo, 3, -1, true, L"项目主页 (GitHub)", L"GitHub Repository"});
             y += ROW_H;
             finishSub(wDip);
             return;
@@ -1074,7 +1343,7 @@ private:
 
         State st = getState_ ? getState_() : State{};
         openSubIdx_ = subIdx;
-        buildSubLayout(subIdx, st.isEnglish);
+        buildSubLayout(subIdx, st);
 
         int physW = std::max(64, static_cast<int>(std::lround((subCardW_ + padDip_ * 2.0) * dpi_)));
         int physH = std::max(64, static_cast<int>(std::lround((subCardH_ + padDip_ * 2.0) * dpi_)));
@@ -1159,11 +1428,15 @@ private:
             -static_cast<int>(std::lround(12.2 * dpi_)), 0, 0, 0, FW_NORMAL,
             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+        fontTitle_ = CreateFontW(
+            -static_cast<int>(std::lround(13.6 * dpi_)), 0, 0, 0, FW_SEMIBOLD,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
         fontHeader_ = CreateFontW(
             -static_cast<int>(std::lround(10.5 * dpi_)), 0, 0, 0, FW_NORMAL,
             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-        return fontMenu_ != nullptr && fontHeader_ != nullptr;
+        return fontMenu_ != nullptr && fontTitle_ != nullptr && fontHeader_ != nullptr;
     }
 
     void releaseSharedResources() {
@@ -1173,6 +1446,7 @@ private:
             hTheme_ = nullptr;
         }
         if (fontMenu_) { DeleteObject(fontMenu_); fontMenu_ = nullptr; }
+        if (fontTitle_) { DeleteObject(fontTitle_); fontTitle_ = nullptr; }
         if (fontHeader_) { DeleteObject(fontHeader_); fontHeader_ = nullptr; }
         if (textDC_) {
             if (oldTextBmp_) SelectObject(textDC_, oldTextBmp_);
@@ -1356,6 +1630,7 @@ private:
                 case 4: return st.autoStart;
                 case 5: return st.showPawprints;
                 case 6: return st.showPawPads;
+                case 7: return st.pauseHotkeyEnabled;
             }
         } else if (it.kind == RowKind::Radio) {
             switch (it.subIdx) {
@@ -1467,6 +1742,21 @@ private:
                     c.moveTo(cx + 2.4, cy - 4.4); c.lineTo(cx + 2.4, cy + 4.4);
                     c.stroke();
                 }
+                break;
+            }
+            case IconId::Keyboard: {
+                // Crisp Windows 11 Segoe Fluent minimalist keyboard glyph (rounded frame + key dots + spacebar)
+                traceRoundRect(c, cx - 5.6, cy - 3.7, 11.2, 7.4, 1.5);
+                c.stroke();
+                c.beginPath();
+                c.arc(cx - 3.0, cy - 1.2, 0.65, 0.0, TAU);
+                c.arc(cx,       cy - 1.2, 0.65, 0.0, TAU);
+                c.arc(cx + 3.0, cy - 1.2, 0.65, 0.0, TAU);
+                c.fill();
+                c.beginPath();
+                c.moveTo(cx - 2.8, cy + 1.4);
+                c.lineTo(cx + 2.8, cy + 1.4);
+                c.stroke();
                 break;
             }
             case IconId::Exit: {
@@ -1654,8 +1944,18 @@ private:
             }
 
             const wchar_t* lbl = st.isEnglish ? it.labelEn : it.labelZh;
-            wchar_t dynBuf[64]{};
-            if (it.kind == RowKind::Action && it.val == 0) {
+            wchar_t dynBuf[128]{};
+            if (it.kind == RowKind::Toggle && it.val == 7) {
+                const wchar_t* hkW = st.pauseHotkey.empty() ? L"Alt+Q" : st.pauseHotkey.c_str();
+                if (st.pauseHotkeyEnabled && !st.pauseHotkeyActive) {
+                    swprintf_s(dynBuf, st.isEnglish ? L"Enable Shortcut (%s \u00B7 Taken)"
+                                                    : L"启用快捷键 (%s \u00B7 已被占用)", hkW);
+                } else {
+                    swprintf_s(dynBuf, st.isEnglish ? L"Enable Shortcut (%s)"
+                                                    : L"启用快捷键 (%s)", hkW);
+                }
+                lbl = dynBuf;
+            } else if (it.kind == RowKind::Action && it.val == 0) {
                 lbl = st.userPaused ? (st.isEnglish ? L"Resume Cat" : L"恢复猫猫")
                                     : (st.isEnglish ? L"Pause Cat"  : L"暂停猫猫");
             } else if (it.kind == RowKind::Action && it.val == 2) {
@@ -1665,12 +1965,106 @@ private:
                 wVer[vi] = L'\0';
                 swprintf_s(dynBuf, st.isEnglish ? L"Check for Updates (v%s)" : L"检查更新 (v%s)", wVer);
                 lbl = dynBuf;
+            } else if (it.kind == RowKind::Action && it.val == 5) {
+                std::wstring defW = formatHotkeyWide(kDefaultPauseHotkey);
+                swprintf_s(dynBuf, st.isEnglish ? L"Reset to Default (%s)" : L"恢复默认 (%s)", defW.c_str());
+                lbl = dynBuf;
             }
+            bool showPauseHint = (!isSub && it.kind == RowKind::Action && it.val == 0 &&
+                                  st.pauseHotkeyEnabled && st.pauseHotkeyActive && !st.pauseHotkey.empty());
             double rightPad = (it.kind == RowKind::Submenu) ? 24.0 : 10.0;
+            if (showPauseHint) {
+                double hintW = std::min(170.0, static_cast<double>(st.pauseHotkey.size()) * 7.2 + 10.0);
+                drawTextAA(sf, st.pauseHotkey.c_str(), it.x + it.w - hintW - 10.0, it.y, hintW, it.h, colHeader, DT_RIGHT);
+                rightPad = hintW + 16.0;
+            }
             drawTextAA(sf, lbl, it.x + gutterW, it.y, it.w - gutterW - rightPad, it.h, colText, DT_LEFT);
         }
 
         c.restore();
+    }
+
+    void renderRecordingAndPresent() {
+        if (!mainSurf_.hwnd || !mainSurf_.bits) return;
+        Surface& sf = mainSurf_;
+        std::memset(sf.bits, 0, static_cast<size_t>(sf.physW) * sf.physH * 4);
+        auto& c = sf.canvas;
+        c.resetState();
+        c.save();
+        c.scale(dpi_, dpi_);
+
+        const double cx = padDip_, cy = padDip_;
+        const double cardW = mainCardW_, cardH = mainCardH_;
+
+        if (!useNativeAcrylic_) {
+            for (int s = 4; s >= 1; --s) {
+                double spread = s * 2.0;
+                double dy = s * 1.0;
+                double alpha = (darkTheme_ ? 0.11 : 0.045) * (5.0 - s) / 4.0;
+                c.setFillStyle(RGBA::fromFloatAlpha(0, 0, 0, alpha));
+                traceRoundRect(c, cx - spread * 0.5, cy + dy - spread * 0.15, cardW + spread, cardH + spread * 0.7, CARD_R + spread * 0.25);
+                c.fill();
+            }
+            traceRoundRect(c, cx, cy, cardW, cardH, CARD_R);
+            c.setFillStyle(darkTheme_ ? RGBA::fromFloatAlpha(38, 39, 42, 0.94)
+                                      : RGBA::fromFloatAlpha(249, 249, 251, 0.95));
+            c.fill();
+            traceRoundRect(c, cx + 0.5, cy + 0.5, cardW - 1.0, cardH - 1.0, CARD_R - 0.5);
+            c.setStrokeStyle(darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.09)
+                                        : RGBA::fromFloatAlpha(0, 0, 0, 0.09));
+            c.setLineWidth(1.0);
+            c.stroke();
+        }
+
+        const RGBA colText    = darkTheme_ ? RGBA::fromFloatAlpha(246, 246, 248, 0.96) : RGBA::fromFloatAlpha(24, 24, 27, 0.94);
+        const RGBA colMuted   = darkTheme_ ? RGBA::fromFloatAlpha(192, 196, 204, 0.76) : RGBA::fromFloatAlpha(90, 94, 102, 0.80);
+        const RGBA colSubtle  = darkTheme_ ? RGBA::fromFloatAlpha(176, 180, 188, 0.58) : RGBA::fromFloatAlpha(110, 114, 122, 0.68);
+        const RGBA colError   = darkTheme_ ? RGBA::fromHex(0xFF8080) : RGBA::fromHex(0xC42B1C);
+        const RGBA colAccent  = darkTheme_ ? RGBA::fromHex(0x60CDFF) : RGBA::fromHex(0x0067C0);
+        const RGBA colBoxFill = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.055) : RGBA::fromFloatAlpha(0, 0, 0, 0.035);
+
+        const wchar_t* title = recordingEnglish_ ? L"Set Pause Shortcut" : L"设置全局暂停快捷键";
+        drawTextAA(sf, title, cx + 18.0, cy + 12.0, cardW - 36.0, 22.0, colText, DT_LEFT, fontTitle_);
+
+        wchar_t curLine[128]{};
+        if (recordingEnglish_) {
+            swprintf_s(curLine, L"Current: %s%s", recordingCurrentLabel_.c_str(),
+                       recordingCurrentlyEnabled_ ? L"" : L" (Disabled)");
+        } else {
+            swprintf_s(curLine, L"当前：%s%s", recordingCurrentLabel_.c_str(),
+                       recordingCurrentlyEnabled_ ? L"" : L"（未启用）");
+        }
+        drawTextAA(sf, curLine, cx + 18.0, cy + 35.0, cardW - 36.0, 18.0, colMuted, DT_LEFT, fontHeader_);
+
+        // Subtle highlighted capture box
+        traceRoundRect(c, cx + 18.0, cy + 59.0, cardW - 36.0, 34.0, 6.0);
+        c.setFillStyle(colBoxFill);
+        c.fill();
+        traceRoundRect(c, cx + 18.5, cy + 59.5, cardW - 37.0, 33.0, 5.5);
+        c.setStrokeStyle(recordingError_.empty() ? colAccent : colError);
+        c.setLineWidth(1.0);
+        c.stroke();
+
+        const wchar_t* promptTxt = !recordingModPreview_.empty()
+            ? recordingModPreview_.c_str()
+            : (recordingEnglish_ ? L"Press a new shortcut combination\u2026" : L"请直接按下新的快捷键组合\u2026");
+        drawTextAA(sf, promptTxt, cx + 26.0, cy + 59.0, cardW - 52.0, 34.0, colText, DT_CENTER);
+
+        if (!recordingError_.empty()) {
+            drawTextAA(sf, recordingError_.c_str(), cx + 18.0, cy + 97.0, cardW - 36.0, 18.0, colError, DT_LEFT, fontHeader_);
+        }
+
+        const wchar_t* ruleHint = recordingEnglish_
+            ? L"Use Ctrl / Alt / Shift + key, or a function key (e.g. F1\u2013F12)"
+            : L"需搭配 Ctrl / Alt / Shift + 普通键，或单按功能键（如 F1\u2013F12）";
+        const wchar_t* cancelHint = recordingEnglish_
+            ? L"Press Esc or click outside to cancel"
+            : L"按 Esc 或点击外部取消";
+        drawTextAA(sf, ruleHint,   cx + 18.0, cy + 120.0, cardW - 36.0, 16.0, colMuted,  DT_LEFT, fontHeader_);
+        drawTextAA(sf, cancelHint, cx + 18.0, cy + 139.0, cardW - 36.0, 16.0, colSubtle, DT_LEFT, fontHeader_);
+
+        c.restore();
+        presentSurface(sf);
     }
 
     void presentSurface(Surface& sf) {
@@ -1744,7 +2138,18 @@ private:
     uint32_t* textBits_ = nullptr;
     int textW_ = 0, textH_ = 0;
     HFONT fontMenu_ = nullptr;
+    HFONT fontTitle_ = nullptr;
     HFONT fontHeader_ = nullptr;
+
+    bool recordingHotkey_ = false;
+    bool recordingAccepted_ = false;
+    bool recordingEnglish_ = false;
+    bool recordingCurrentlyEnabled_ = false;
+    std::wstring recordingCurrentLabel_;
+    std::wstring recordingError_;
+    std::wstring recordingModPreview_;
+    HotkeyAcceptCallback onHotkeyAccept_;
+    HotkeyCancelCallback onHotkeyCancel_;
 };
 
 } // namespace cat

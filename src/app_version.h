@@ -5,10 +5,11 @@
 namespace cat {
 
 #ifndef CATCURSOR_VERSION_STR
-#define CATCURSOR_VERSION_STR "1.1.6"
+#define CATCURSOR_VERSION_STR "1.1.7"
 #endif
 
 inline constexpr const char* kAppVersion = CATCURSOR_VERSION_STR;
+inline constexpr const char* kRepoUrl = "https://github.com/Nemo-TuTu/CatCursor-Native";
 inline constexpr const char* kReleasesLatestUrl = "https://github.com/Nemo-TuTu/CatCursor-Native/releases/latest";
 
 // Parses "v1.1.5" or "1.2.0" into {major, minor, patch}. Returns false on invalid input.
