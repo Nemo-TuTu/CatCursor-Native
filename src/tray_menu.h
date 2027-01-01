@@ -36,12 +36,14 @@ public:
         int opacityPct = 100;      // 20..100 continuous global opacity ceiling
         int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 3=LaserDot, 4=Dot
         int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
+        int followDistance = 100;
         int followSpeed = 100;     // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
         int fpsCap = 0;            // 0=Auto, 60, 30
         int langMode = 0;          // 0=Auto, 1=Zh, 2=En
         bool isEnglish = false;    // resolved display language
         bool autoPauseFs = true;
         bool funAnims = true;
+        bool avoidCursor = true;
         bool showPawPads = true;
         bool showPawprints = false;
         bool textFade = true;
@@ -57,7 +59,7 @@ public:
 
     using ActionCallback       = std::function<void(UINT cmdId, bool closeAfter)>;
     using OpacityCallback      = std::function<void(int pct, bool saveNow)>;
-    using FollowSpeedCallback  = std::function<void(int speedVal, bool saveNow)>;
+    using FollowCallback       = std::function<void(cat::FollowSetting, int pct, bool saveNow)>;
     using HotkeyAcceptCallback = std::function<std::wstring(const HotkeySpec&)>;
     using HotkeyCancelCallback = std::function<void()>;
     using StateGetter          = std::function<State()>;
@@ -68,7 +70,7 @@ public:
         UINT opacityReset;
         UINT curCatnip, curLaserDot, curDot, curNative;
         UINT yarnHideFile, yarnAlways, yarnOff;
-        UINT followReset, followClassic;
+        UINT followReset, followClassic, distanceReset, avoidCursor;
         UINT hotkeyToggle, hotkeyEdit, hotkeyReset;
         UINT fpsAuto, fps60, fps30;
         UINT langAuto, langZh, langEn;
@@ -131,9 +133,9 @@ public:
         return false;
     }
 
-    bool getSubSliderPoint(double frac01, int& outX, int& outY) const {
+    bool getSubSliderPoint(double frac01, int& outX, int& outY, int group = -1) const {
         for (const auto& it : subItems_) {
-            if (it.kind == RowKind::Slider) {
+            if (it.kind == RowKind::Slider && (group < 0 || it.subIdx == group)) {
                 double tx0 = it.x + 12.0;
                 double tx1 = it.x + it.w - 50.0;
                 double dipX = tx0 + std::clamp(frac01, 0.0, 1.0) * (tx1 - tx0);
@@ -162,10 +164,9 @@ public:
             int finalOp = getState_ ? getState_().opacityPct : 100;
             onOpacity_(finalOp, true);
         }
-        if (wasOpen && followSpeedDirty_ && onFollowSpeed_) {
-            followSpeedDirty_ = false;
-            int finalSpd = getState_ ? getState_().followSpeed : 100;
-            onFollowSpeed_(finalSpd, true);
+        if (wasOpen && followDirty_ && onFollow_) {
+            followDirty_ = false;
+            onFollow_(lastSetting_, lastPct_, true);
         }
         closeSubmenu();
         destroySurface(mainSurf_);
@@ -174,7 +175,7 @@ public:
         mainPressed_ = -1;
         openSubIdx_ = -1;
         opacityDirty_ = false;
-        followSpeedDirty_ = false;
+        followDirty_ = false;
         mainTrackingLeave_ = false;
         useNativeAcrylic_ = false;
         openedAtMs_ = 0;
@@ -214,7 +215,7 @@ public:
     bool open(HINSTANCE hInst, POINT anchorPt, const RECT& workRect, double dpiScale,
               const CmdIds& ids, StateGetter getter, ActionCallback onAction, bool excludeCapture,
               bool showVisible = true, OpacityCallback onOpacity = nullptr,
-              FollowSpeedCallback onFollowSpeed = nullptr) {
+              FollowCallback onFollow = nullptr) {
         close();
         dismissedByTrayMs_ = 0;
         hInst_ = hInst;
@@ -222,9 +223,9 @@ public:
         getState_ = std::move(getter);
         onAction_ = std::move(onAction);
         onOpacity_ = std::move(onOpacity);
-        onFollowSpeed_ = std::move(onFollowSpeed);
+        onFollow_ = std::move(onFollow);
         opacityDirty_ = false;
-        followSpeedDirty_ = false;
+        followDirty_ = false;
         excludeCapture_ = excludeCapture;
         showVisible_ = showVisible;
         workRect_ = workRect;
@@ -739,10 +740,9 @@ private:
                             int curOp = getState_ ? getState_().opacityPct : 100;
                             onOpacity_(curOp, true);
                         }
-                        if (followSpeedDirty_ && onFollowSpeed_) {
-                            followSpeedDirty_ = false;
-                            int curSpd = getState_ ? getState_().followSpeed : 100;
-                            onFollowSpeed_(curSpd, true);
+                        if (followDirty_ && onFollow_) {
+                            followDirty_ = false;
+                            onFollow_(lastSetting_, lastPct_, true);
                         }
                     }
                     if (subPressed_ != -1) {
@@ -1142,7 +1142,7 @@ private:
         };
 
         if (subIdx == 3) {
-            // Grouped submenu: Behavior & Follow (continuous Follow Speed slider + Classic + Drag Yarn Ball)
+            // Grouped submenu: Behavior & Follow (Follow Speed + Classic + Follow Distance + Drag Yarn Ball)
             double wDip = isEnglish ? 216.0 : 208.0;
             double itemX = ox + PAD_H;
             double itemW = wDip - PAD_H * 2.0;
@@ -1164,6 +1164,14 @@ private:
             y += 34.0;
             addRadio(ids_.followReset,   100, 7, L"恢复默认 (1.0×)",     L"Reset to 1.0×");
             addRadio(ids_.followClassic,   2, 7, L"经典跟手",            L"Classic");
+            addDiv();
+            addHdr(L"跟随指针距离", L"Follow Distance");
+            subItems_.push_back({itemX, y, itemW, 34.0, RowKind::Slider, IconId::None, 0, 0, 8, false, L"", L""});
+            y += 34.0;
+            addRadio(ids_.distanceReset, 100, 8, L"恢复默认 (1.0×)", L"Reset to 1.0×");
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Toggle, IconId::None,
+                                 ids_.avoidCursor, 8, -1, true, L"静止防遮挡", L"Avoid Cursor at Rest"});
+            y += ROW_H;
             addDiv();
             addHdr(L"拖动毛线球", L"Drag Yarn Ball");
             addRadio(ids_.yarnHideFile, 1, 3, L"拖动文件时隐藏", L"Hide on File Drag");
@@ -1319,17 +1327,16 @@ private:
         return std::clamp(static_cast<int>(std::lround(20.0 + sliderFracFromX(it, dipX) * 80.0)), 20, 100);
     }
 
-    static int followSpeedFromSliderX(const MenuRow& it, double dipX) {
-        // 50%..300% (0.5x..3.0x) snapped cleanly in 10% (0.1x) increments
-        int raw = static_cast<int>(std::lround((50.0 + sliderFracFromX(it, dipX) * 250.0) / 10.0)) * 10;
-        return std::clamp(raw, 50, 300);
-    }
-
     void applySliderDrag(const MenuRow& it, double dipX, bool saveNow) {
-        if (it.subIdx == 7) {
-            int spd = followSpeedFromSliderX(it, dipX);
-            followSpeedDirty_ = !saveNow;
-            if (onFollowSpeed_) onFollowSpeed_(spd, saveNow);
+        if (it.subIdx == 7 || it.subIdx == 8) {
+            lastSetting_ = it.subIdx == 8 ? cat::FollowSetting::Distance : cat::FollowSetting::Speed;
+            double frac = sliderFracFromX(it, dipX);
+            double value = it.subIdx == 8
+                ? std::lerp(double(cat::kDistanceMin), double(cat::kDistanceMax), frac)
+                : std::lerp(double(cat::kFollowSpeedMinPct), double(cat::kFollowSpeedMaxPct), frac);
+            lastPct_ = cat::snapFollowSlider(lastSetting_, value);
+            followDirty_ = !saveNow;
+            if (onFollow_) onFollow_(lastSetting_, lastPct_, saveNow);
         } else {
             int pct = opacityFromSliderX(it, dipX);
             opacityDirty_ = !saveNow;
@@ -1631,6 +1638,7 @@ private:
                 case 5: return st.showPawprints;
                 case 6: return st.showPawPads;
                 case 7: return st.pauseHotkeyEnabled;
+                case 8: return st.avoidCursor;
             }
         } else if (it.kind == RowKind::Radio) {
             switch (it.subIdx) {
@@ -1642,6 +1650,7 @@ private:
                 case 5: return st.langMode == it.val;
                 case 6: return st.opacityPct == it.val;
                 case 7: return st.followSpeed == it.val;
+                case 8: return st.followDistance == it.val;
             }
         }
         return false;
@@ -1862,7 +1871,10 @@ private:
                 bool isSpeed = (it.subIdx == 7);
                 double frac = 1.0;
                 wchar_t valBuf[24]{};
-                if (isSpeed) {
+                if (it.subIdx == 8) {
+                    frac = double(st.followDistance - cat::kDistanceMin) / (cat::kDistanceMax - cat::kDistanceMin);
+                    swprintf_s(valBuf, L"%.2f×", st.followDistance / 100.0);
+                } else if (isSpeed) {
                     bool isClassic = (st.followSpeed == 2);
                     int spd = isClassic ? 300 : std::clamp(st.followSpeed, 50, 300);
                     frac = isClassic ? 1.0 : (static_cast<double>(spd - 50) / 250.0);
@@ -2101,14 +2113,16 @@ private:
     StateGetter getState_;
     ActionCallback onAction_;
     OpacityCallback onOpacity_;
-    FollowSpeedCallback onFollowSpeed_;
+    FollowCallback onFollow_;
     RECT workRect_{};
     bool excludeCapture_ = false;
     bool useNativeAcrylic_ = false;
     bool showVisible_ = true;
     bool subDraggingSlider_ = false;
     bool opacityDirty_ = false;
-    bool followSpeedDirty_ = false;
+    cat::FollowSetting lastSetting_ = cat::FollowSetting::Speed;
+    int lastPct_ = 100;
+    bool followDirty_ = false;
 
     double dpi_ = 1.0;
     double padDip_ = 0.0;

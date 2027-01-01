@@ -78,6 +78,8 @@ constexpr UINT IDM_LANG_ZH           = 1046;
 constexpr UINT IDM_LANG_EN           = 1047;
 constexpr UINT IDM_OPACITY_RESET     = 1050;
 constexpr UINT IDM_FOLLOW_RESET      = 1051;
+constexpr UINT IDM_AVOID_CURSOR      = 1060;
+constexpr UINT IDM_DISTANCE_RESET    = 1054;
 constexpr UINT IDM_FOLLOW_CLASSIC    = 1053;
 constexpr UINT IDM_CHECK_UPDATES     = 1055;
 constexpr UINT IDM_OPEN_REPO         = 1056;
@@ -995,6 +997,8 @@ struct App {
     int sizeVal = 78; // 55, 78, 116
     int opacityPct = 100; // 20..100 continuous global opacity ceiling
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
+    int followDistance = 100;
+    bool avoidCursor = true;
     int followSpeed = cat::kFollowSpeedDefault; // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
     std::atomic<bool> updateCheckRunning{false};
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
@@ -1202,7 +1206,23 @@ struct App {
         }
         long long hkRaw = 0;
         if (f >> hkRaw) {
-            cat::parseStoredHotkey(hkRaw, pauseHotkeyEnabled, pauseHotkey, false);
+            bool validHotkey = cat::parseStoredHotkey(hkRaw, pauseHotkeyEnabled, pauseHotkey, false);
+            // Earlier builds stored distance and optional avoidance on lines 15–16.
+            // A single ambiguous value (e.g. 120) must preserve the upstream F-key.
+            int distancePct = 100, avoid = 1;
+            const bool hasDistance = static_cast<bool>(f >> distancePct);
+            const bool hasAvoid = hasDistance && static_cast<bool>(f >> avoid);
+            const bool legacyPair = hasDistance && !hasAvoid && (distancePct == 0 || distancePct == 1);
+            if ((legacyPair || (!hasDistance && !validHotkey)) && hkRaw >= cat::kDistanceMin &&
+                hkRaw <= cat::kDistanceMax && hkRaw % cat::kDistanceStep == 0) {
+                pauseHotkeyEnabled = false;
+                pauseHotkey = cat::kDefaultPauseHotkey;
+                followDistance = static_cast<int>(hkRaw);
+                if (legacyPair) avoidCursor = distancePct != 0;
+            } else {
+                if (hasDistance) followDistance = cat::normalizeDistance(distancePct);
+                if (hasAvoid && (avoid == 0 || avoid == 1)) avoidCursor = avoid != 0;
+            }
         } else {
             pauseHotkeyEnabled = false;
             pauseHotkey = cat::kDefaultPauseHotkey;
@@ -1225,7 +1245,9 @@ struct App {
             std::to_string(static_cast<int>(followSpeed)) + "\n" +
             (showPawprints ? "1\n" : "0\n") +
             (showPawPads ? "1\n" : "0\n") +
-            std::to_string(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, false)) + "\n";
+            std::to_string(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, false)) + "\n" +
+            std::to_string(followDistance) + "\n" +
+            (avoidCursor ? "1\n" : "0\n");
 
         // Atomic write via sibling .tmp + FlushFileBuffers + MoveFileExW so AV locks / full disk never corrupt prefs.
         std::wstring tempPath = path + L".tmp";
@@ -1290,6 +1312,11 @@ struct App {
             anyLoaded = true;
         }
         if (readDword(L"ShowPawprints", v) && v <= 1) { showPawprints = (v != 0); anyLoaded = true; }
+        if (readDword(L"FollowDistance", v) && v <= cat::kDistanceMax) {
+            followDistance = cat::normalizeDistance(static_cast<int>(v));
+            anyLoaded = true;
+        }
+        if (readDword(L"AvoidCursor", v) && v <= 1) { avoidCursor = (v != 0); anyLoaded = true; }
         if (readDword(L"ShowPawPads", v) && v <= 1) { showPawPads = (v != 0); anyLoaded = true; }
         if (readDword(L"PauseHotkey", v)) {
             cat::parseStoredHotkey(static_cast<long long>(v), pauseHotkeyEnabled, pauseHotkey, false);
@@ -1331,6 +1358,8 @@ struct App {
         writeDword(L"OpacityPct", static_cast<DWORD>(opacityPct));
         writeDword(L"FollowSpeed", static_cast<DWORD>(followSpeed));
         writeDword(L"ShowPawprints", showPawprints ? 1u : 0u);
+        writeDword(L"FollowDistance", static_cast<DWORD>(followDistance));
+        writeDword(L"AvoidCursor", avoidCursor ? 1u : 0u);
         writeDword(L"ShowPawPads", showPawPads ? 1u : 0u);
         writeDword(L"PauseHotkey", static_cast<DWORD>(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, false)));
         RegCloseKey(key);
@@ -1658,7 +1687,7 @@ struct App {
             IDM_OPACITY_RESET,
             IDM_CUR_CATNIP, IDM_CUR_LASER_DOT, IDM_CUR_DOT, IDM_CUR_NATIVE,
             IDM_YARN_HIDE_FILE, IDM_YARN_ALWAYS, IDM_YARN_OFF,
-            IDM_FOLLOW_RESET, IDM_FOLLOW_CLASSIC,
+            IDM_FOLLOW_RESET, IDM_FOLLOW_CLASSIC, IDM_DISTANCE_RESET, IDM_AVOID_CURSOR,
             IDM_HOTKEY_TOGGLE, IDM_HOTKEY_EDIT, IDM_HOTKEY_RESET,
             IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
             IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
@@ -1676,6 +1705,8 @@ struct App {
         st.opacityPct = opacityPct;
         st.cursorStyle = static_cast<int>(cursorStyle);
         st.yarnMode = static_cast<int>(yarnMode);
+        st.followDistance = followDistance;
+        st.avoidCursor = avoidCursor;
         st.followSpeed = static_cast<int>(followSpeed);
         st.fpsCap = fpsCap;
         st.langMode = static_cast<int>(langMode);
@@ -1710,6 +1741,16 @@ struct App {
                 catAlpha = catAlphaTarget = 255.0;
                 savePrefs();
                 redrawNow = true;
+                break;
+            case IDM_AVOID_CURSOR:
+                avoidCursor = !avoidCursor;
+                if (ctrl) ctrl->setAvoidCursor(avoidCursor);
+                savePrefs();
+                break;
+            case IDM_DISTANCE_RESET:
+                followDistance = 100;
+                if (ctrl) ctrl->setFollowDistance(followDistance);
+                savePrefs();
                 break;
             case IDM_FOLLOW_RESET:
             case IDM_FOLLOW_CLASSIC:
@@ -2084,9 +2125,14 @@ struct App {
                     armNextTimer(now);
                 }
             },
-            [this](int spd, bool saveNow) {
-                followSpeed = cat::normalizeFollowSpeed(spd);
-                if (ctrl) ctrl->setFollowSpeed(followSpeed);
+            [this](cat::FollowSetting setting, int pct, bool saveNow) {
+                if (setting == cat::FollowSetting::Distance) {
+                    followDistance = cat::normalizeDistance(pct);
+                    if (ctrl) ctrl->setFollowDistance(followDistance);
+                } else {
+                    followSpeed = cat::normalizeFollowSpeed(pct);
+                    if (ctrl) ctrl->setFollowSpeed(followSpeed);
+                }
                 if (saveNow) savePrefs();
             });
     }
@@ -2192,7 +2238,8 @@ struct App {
 
     void ensureController(double dipX, double dipY, double now) {
         if (!ctrl) {
-            ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
+            ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false, followDistance);
+            ctrl->setAvoidCursor(avoidCursor);
             ctrl->setBounds(viewW, viewH);
             ctrl->setFollowSpeed(followSpeed);
             ctrl->setFunAnimations(funAnimations);
@@ -3643,8 +3690,146 @@ int runSelfTest(HINSTANCE hInst) {
     }
 
     // Verify continuous FollowSpeed (0.5x / 1.0x / 2.0x / 3.0x / Classic v1.0.0) across 30/60/120 Hz sweeps
+    bool followDistanceOk = true;
     bool followSpeedOk = true;
     for (int hz : {30, 60, 120}) {
+        // Measure the model origin in world units, undoing scale and vertical projection.
+        for (int speed : {100, cat::kFollowSpeedClassic}) {
+            constexpr double scale = 0.78;
+            cat::CatController tc(400, 300, scale, false, 50);
+            tc.setBounds(2560, 1440);
+            tc.setFunAnimations(false);
+            tc.setFollowSpeed(speed);
+            double now = 1000.0, x = 400.0;
+            auto advance = [&](int frames, double velocity) {
+                double gap = 0.0;
+                for (int i = 0; i < frames; ++i) {
+                    now += 1000.0 / hz;
+                    x += velocity / hz;
+                    tc.pointerMove(x, 300, now);
+                    auto frame = tc.update(1.0 / hz, now);
+                    gap = std::hypot(x - frame.x, (300 - frame.y) / cat::CatController::DV) / scale;
+                }
+                return gap;
+            };
+            if (std::abs(advance(1, 0) - 20.9) > 0.1) followDistanceOk = false;
+            double nearGap = advance(hz * 2, 180);
+            tc.setAvoidCursor(false);
+            tc.setFollowDistance(300);
+            double farGap = advance(hz * 2, 180);
+            if (!(farGap > nearGap + 50)) followDistanceOk = false;
+            if (std::abs(advance(hz * 8, 0) - 125.4) > 1.0) followDistanceOk = false;
+            tc.setFollowDistance(100);
+            if (std::abs(advance(hz * 2, 0) - 41.8) > 1.0) followDistanceOk = false;
+            tc.setFollowDistance(155);
+            if (std::abs(advance(hz * 2, 0) - 64.79) > 1.0) followDistanceOk = false;
+        }
+        // Reverse vertically, then stop after an upward approach near the top edge.
+        for (int pct : {50, 100, 200, 300}) {
+            cat::CatController tc(600, 100, 1.0, false, pct);
+            tc.setBounds(1600, 1200);
+            tc.setFunAnimations(false);
+            auto original = std::make_unique<cat::CatController>(600, 100, 1.0, false, pct);
+            original->setBounds(1600, 1200);
+            original->setFunAnimations(false);
+            original->setAvoidCursor(false);
+            double x = 0, y = 0;
+            for (int i = 0; i <= 10 * hz; ++i) {
+                double now = 1000.0 + i * 1000.0 / hz;
+                double pointerY = 20 + 300.0 * std::max(0, 2 * hz - std::abs(i - 2 * hz)) / hz;
+                tc.pointerMove(600, pointerY, now);
+                auto frame = tc.update(1.0 / hz, now);
+                original->pointerMove(600, pointerY, now);
+                auto baseline = original->update(1.0 / hz, now);
+                if (i <= 4 * hz && (frame.x != baseline.x || frame.y != baseline.y ||
+                                    frame.pose.root.yaw != baseline.pose.root.yaw)) followDistanceOk = false;
+                // Different turn start times change the final integration step slightly.
+                if (i == 10 * hz && (std::hypot(frame.x - baseline.x, frame.y - baseline.y) > 0.5 ||
+                    std::abs(frame.pose.root.yaw - baseline.pose.root.yaw) > 0.01)) followDistanceOk = false;
+                if (i == 4 * hz + hz / 4 && std::abs(frame.x - 600) <= std::abs(baseline.x - 600))
+                    followDistanceOk = false;
+                if (i > 4 * hz && std::hypot(frame.x - 600 - x, frame.y - pointerY - y * cat::CatController::DV) > 700.0 / hz + 0.01)
+                    followDistanceOk = false;
+                x = frame.x - 600;
+                y = (frame.y - pointerY) / cat::CatController::DV;
+            }
+            double restart = 11000.0 + 1000.0 / hz;
+            tc.pointerMove(610, 20, restart);
+            auto resumed = tc.update(1.0 / hz, restart);
+            if (std::hypot(resumed.x - 600 - x, resumed.y - 20 - y * cat::CatController::DV) > 24)
+                followDistanceOk = false;
+            double radius = cat::kBaseDistance * pct / 100.0;
+            if (std::abs(std::hypot(x, y) - radius) > 1)
+                followDistanceOk = false;
+        }
+        // Render vertical and diagonal stops at 2x. A close approach can start
+        // inside the silhouette, but the brake must never push the cat back.
+        for (double slope : {0.0, 0.5, 1.0, -1.0}) {
+            for (int speed : {150, 300, 600, 1200, 2000}) {
+                if (slope < 0 && speed != 600) continue;
+                double vx = slope * speed;
+                cat::CatController tc(1200 + vx, 280 + speed, 0.78, false, 200);
+                tc.setBounds(4200, 3000);
+                tc.setFunAnimations(true);
+                cat::Canvas2D surface;
+                surface.resize(240, 240);
+                double stopGap = 0;
+                for (int i = -hz; i <= 3 * hz; ++i) {
+                    double now = 2000.0 + 1000.0 * i / hz;
+                    if (i <= 0) tc.pointerMove(1200 - vx * i / hz, 280 - speed * i / double(hz), now);
+                    auto frame = tc.update(1.0 / hz, now);
+                    if (i < 0) continue;
+                    if (i == 0) stopGap = frame.y - 280;
+                    if (frame.y - 280 > stopGap + 0.5) followDistanceOk = false;
+                    surface.clear();
+                    cat::CatRig::DrawOpts opts;
+                    opts.x = 120 + frame.x - 1200;
+                    opts.y = 120 + frame.y - 280;
+                    opts.scale = frame.scale;
+                    app.rig.draw(surface, frame.pose, opts);
+                    bool tip = (surface.pixels()[120 * 240 + 120] >> 24) != 0;
+                    bool body = (surface.pixels()[129 * 240 + 124] >> 24) != 0;
+                    // At close range the original turn can briefly sweep over the arrow.
+                    int grace = slope != 0 ? hz : hz / 2;
+                    if ((stopGap >= 80 || i >= grace) && (tip || (slope != 0 && body)))
+                        followDistanceOk = false;
+                }
+            }
+        }
+        // A right-up turn used to freeze, then catch up in a single frame.
+        for (bool interrupt : {false, true}) {
+            cat::CatController tc(2200, 2600, 0.78, false, 200);
+            tc.setBounds(4800, 4800);
+            tc.setFunAnimations(true);
+            double x = 0, y = 0, prev = 0;
+            for (int i = -hz; i <= 3 * hz; ++i) {
+                double now = 2000.0 + 1000.0 * i / hz;
+                double offset = 300.0 * i / (std::sqrt(2.0) * hz);
+                if (i <= 0) tc.pointerMove(2400 + offset, 2400 - offset, now);
+                if (interrupt && i == hz / 2) tc.pointerMove(2410, 2400, now);
+                const auto& f = tc.update(1.0 / hz, now);
+                double step = std::hypot(f.x - x, f.y - y);
+                if (i > 0 && (step - prev) * hz > 240.0) followDistanceOk = false;
+                x = f.x; y = f.y; prev = step;
+            }
+        }
+        // A fast diagonal flick can trigger a stationary wind-up before the dash.
+        for (int follow : {200, 300}) {
+            double delta = 1200.0 / std::sqrt(2.0);
+            cat::CatController tc(2400 - delta, 2400 + delta, 0.78, false, 200);
+            tc.setBounds(4800, 4800);
+            tc.setFollowSpeed(follow);
+            tc.setFunAnimations(true);
+            double x = 0, y = 0, prev = 0;
+            for (int i = -hz; i <= 2 * hz; ++i) {
+                double now = 2000.0 + 1000.0 * i / hz;
+                if (i <= 0) tc.pointerMove(2400 + delta * i / hz, 2400 - delta * i / hz, now);
+                const auto& f = tc.update(1.0 / hz, now);
+                double step = std::hypot(f.x - x, f.y - y);
+                if (i > 0 && (step - prev) * hz > 240.0) followSpeedOk = false;
+                x = f.x; y = f.y; prev = step;
+            }
+        }
         auto sweepGap = [hz](int speedVal) {
             cat::CatController tc(400.0, 300.0, 0.78, false);
             tc.setBounds(2560.0, 1440.0);
@@ -3821,6 +4006,8 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->langMode = LangMode::En;
         wApp->opacityPct = 70;
         wApp->followSpeed = 180;
+        wApp->followDistance = 155;
+        wApp->avoidCursor = false;
         wApp->showPawprints = true;
         wApp->showPawPads = false;
         wApp->pauseHotkeyEnabled = true;
@@ -3843,6 +4030,7 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
             rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode ||
             rFile->opacityPct != wApp->opacityPct || rFile->followSpeed != wApp->followSpeed ||
+            rFile->followDistance != wApp->followDistance || rFile->avoidCursor ||
             rFile->showPawprints != wApp->showPawprints || rFile->showPawPads != wApp->showPawPads ||
             rFile->pauseHotkeyEnabled != true || rFile->pauseHotkey != wApp->pauseHotkey) {
             prefsOk = false;
@@ -3856,6 +4044,14 @@ int runSelfTest(HINSTANCE hInst) {
             prefsOk = false;
         }
         wApp->pauseHotkeyEnabled = true;
+        // Pre-hotkey distance builds used line 15 for distance and optionally 16 for avoidance.
+        for (bool distanceOnly : {true, false}) {
+            std::ofstream(tmpPref, std::ios::trunc) << "black\n78\n60\n0\n1\n1\n0\n1\n1\n0\n100\n100\n0\n1\n" << (distanceOnly ? "200\n" : "120\n0\n");
+            auto legacy = std::make_unique<App>();
+            if (!legacy->loadPrefsFromFile(tmpPref) || legacy->followDistance != (distanceOnly ? 200 : 120) ||
+                legacy->avoidCursor != distanceOnly || legacy->pauseHotkeyEnabled ||
+                legacy->pauseHotkey != cat::kDefaultPauseHotkey) prefsOk = false;
+        }
         // Legacy 14-line files and invalid line-15 hotkey values must cleanly default to OFF + Alt+Q
         for (const char* suffix : {"", "-1\n", "3\n", "0\n"}) {
             std::ofstream(tmpPref, std::ios::trunc) << "black\n78\n60\n2\n1\n1\n0\n1\n1\n2\n85\n" << suffix;
@@ -3863,7 +4059,7 @@ int runSelfTest(HINSTANCE hInst) {
             if (!legacy->loadPrefsFromFile(tmpPref) ||
                 legacy->cursorStyle != cat::CursorStyle::CatnipWand ||
                 legacy->opacityPct != 85 ||
-                legacy->followSpeed != cat::kFollowSpeedDefault ||
+                !legacy->avoidCursor || legacy->followDistance != 100 || legacy->followSpeed != cat::kFollowSpeedDefault ||
                 legacy->showPawprints != false ||
                 legacy->showPawPads != true ||
                 legacy->pauseHotkeyEnabled != false ||
@@ -3896,6 +4092,7 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
             rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode ||
             rReg->opacityPct != wApp->opacityPct || rReg->followSpeed != wApp->followSpeed ||
+            rReg->followDistance != wApp->followDistance || rReg->avoidCursor ||
             rReg->showPawprints != wApp->showPawprints || rReg->showPawPads != wApp->showPawPads ||
             rReg->pauseHotkeyEnabled != true || rReg->pauseHotkey != wApp->pauseHotkey) {
             prefsOk = false;
@@ -4543,11 +4740,15 @@ int runSelfTest(HINSTANCE hInst) {
         // 5) Open Behavior & Follow grouped submenu (subIdx=3): drag Follow Speed slider to 60% (~200=2.0x) + Classic + Reset
         {
             int spdVal = 100;
-            bool spdSaved = false;
+            bool followSaved = false;
             if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
                          [&]() { return app.getTrayMenuState(); },
                          [&](UINT cid, bool) { app.handleCommand(cid); }, false, false, nullptr,
-                         [&](int spd, bool saveNow) { app.followSpeed = spdVal = spd; if (saveNow) spdSaved = true; })) {
+                         [&](cat::FollowSetting setting, int pct, bool saveNow) {
+                             if (setting == cat::FollowSetting::Distance) app.followDistance = pct;
+                             else app.followSpeed = spdVal = pct;
+                             if (saveNow) followSaved = true;
+                         })) {
                 trayMenuOk = false;
             } else {
                 int fx = 0, fy = 0, slX = 0, slY = 0;
@@ -4556,7 +4757,13 @@ int runSelfTest(HINSTANCE hInst) {
                 if (!tm.isSubOpen() || !tm.subHwnd() || !tm.getSubSliderPoint(0.6, slX, slY)) trayMenuOk = false;
                 SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(slX, slY));
                 SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(slX, slY));
-                if (spdVal < 190 || spdVal > 210 || !spdSaved || !tm.isOpen()) trayMenuOk = false;
+                if (spdVal < 190 || spdVal > 210 || !followSaved || !tm.isOpen()) trayMenuOk = false;
+                followSaved = false;
+                if (!tm.getSubSliderPoint(0.5, slX, slY, 8)) trayMenuOk = false;
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(slX, slY));
+                if (followSaved || app.followDistance != 175) trayMenuOk = false;
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(slX, slY));
+                if (!followSaved || app.followSpeed != spdVal || !tm.isOpen()) trayMenuOk = false;
                 int cx = 0, cy = 0;
                 if (!tm.getSubItemCenterByCmd(IDM_FOLLOW_CLASSIC, cx, cy)) trayMenuOk = false;
                 SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
@@ -4564,6 +4771,11 @@ int runSelfTest(HINSTANCE hInst) {
                 if (tm.isOpen() || app.getTrayMenuState().followSpeed != cat::kFollowSpeedClassic) trayMenuOk = false;
                 tm.close();
             }
+            app.handleCommand(IDM_AVOID_CURSOR);
+            if (app.getTrayMenuState().avoidCursor) trayMenuOk = false;
+            app.handleCommand(IDM_AVOID_CURSOR);
+            app.handleCommand(IDM_DISTANCE_RESET);
+            if (app.followDistance != 100 || app.followSpeed != cat::kFollowSpeedClassic) trayMenuOk = false;
             app.handleCommand(IDM_FOLLOW_RESET);
             if (app.followSpeed != cat::kFollowSpeedDefault) trayMenuOk = false;
         }
@@ -4772,7 +4984,7 @@ int runSelfTest(HINSTANCE hInst) {
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
     bool passed = app.drawn && visible >= 100 && clickThrough && sleepTier == 2 && fsTestOk &&
-                  noTeleportOk && followSpeedOk && remapOk && yarnModeOk && yarnZOk && captureHideOk &&
+                  noTeleportOk && followDistanceOk && followSpeedOk && remapOk && yarnModeOk && yarnZOk && captureHideOk &&
                   prefsOk && pawprintsOk && dizzyOk && funAnimsOk && displayChangeOk && textFadeOk &&
                   trayMenuOk && hotkeyOk;
     std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
@@ -4784,6 +4996,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " sleep_tier=" << sleepTier
         << " fs_detect=" << (fsTestOk ? "true" : "false")
         << " no_teleport=" << (noTeleportOk ? "true" : "false")
+        << " follow_distance_ok=" << (followDistanceOk ? "true" : "false")
         << " follow_speed_ok=" << (followSpeedOk ? "true" : "false")
         << " max_step_dip=" << maxStepDip
         << " remap_ok=" << (remapOk ? "true" : "false")
