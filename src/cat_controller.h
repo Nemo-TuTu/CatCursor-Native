@@ -253,6 +253,7 @@ public:
         if (Z_.arcDuration > 0) Z_ = {};
         brakeSpeed_ = 0.0;
         oA_ = distance;
+        insideScale_ = kBaseDistance / distance;
         XA_ = 0.0;
         if (isRestClip(pA_.name)) wakeUp(true);
     }
@@ -1780,6 +1781,14 @@ private:
         return bestU;
     }
 
+    // Map the pointer vector to the original radius for steering only.
+    // Outside, preserve excess distance. Inside, map continuously to zero
+    // so passing through the cat cannot flip the steering vector.
+    double steeringScale(double distance) const {
+        if (oA_ == kBaseDistance) return 1.0;
+        return distance <= oA_ ? insideScale_ : (distance - oA_ + kBaseDistance) / distance;
+    }
+
     void stepMove(double dt, Vec2 target, Vec2 vel, bool brake) {
         // l_ is averaged over the display frame. Keep the instantaneous
         // braking speed only across consecutive stationary chase substeps.
@@ -1788,16 +1797,19 @@ private:
         double S = target.x - t_.x, U = target.z - t_.z;
         double m = std::hypot(S, U); if (m < 1e-6) m = 1e-6;
         double D = std::hypot(vel.x, vel.z * FQ);
-        if (!P_ && L_ > 7.0 && D > 110.0 && eV_ == 0.0 && !Z_.active && m < 1.25 * oA_) P_ = true;
-        if (P_ && (D < 70.0 || eV_ > 0.0 || m > 1.35 * oA_ || S * vel.x + U * vel.z > 0.3 * oA_ * std::hypot(vel.x, vel.z))) P_ = false;
+        // Keep the original reversal hysteresis measured from the requested radius.
+        const double gap = m - oA_;
+        const double scale = steeringScale(m);
+        if (!P_ && L_ > 7.0 && D > 110.0 && eV_ == 0.0 && !Z_.active && gap < 0.25 * kBaseDistance) P_ = true;
+        if (P_ && (D < 70.0 || eV_ > 0.0 || gap > 0.35 * kBaseDistance || (S * vel.x + U * vel.z) * scale > 0.3 * kBaseDistance * std::hypot(vel.x, vel.z))) P_ = false;
         double u = mix(0.045, 0.115, ss(150.0, 420.0, D)) * (1.0 - eV_);
         double k = vel.x * u, f = vel.z * u;
-        double v = std::hypot(k, f), BA = 1.6 * oA_;
+        double v = std::hypot(k, f), BA = 1.6 * kBaseDistance;
         if (v > BA) { k *= BA / v; f *= BA / v; }
-        double uA = S + k, AA = U + f;
+        double uA = S * scale + k, AA = U * scale + f;
         if (Z_.active) g_ = CatPose::wrap(g_ + clamp(CatPose::wrap(Z_.to - g_), -Z_.w * dt, Z_.w * dt));
         else if (P_) g_ = std::atan2(vel.x, vel.z);
-        else if (eV_ < 0.3 && std::hypot(uA, AA) > mix(0.45, 0.2, ss(150.0, 420.0, D)) * oA_) g_ = std::atan2(uA, AA);
+        else if (eV_ < 0.3 && std::hypot(uA, AA) > mix(0.45, 0.2, ss(150.0, 420.0, D)) * kBaseDistance) g_ = std::atan2(uA, AA);
 
         double N = CatPose::wrap(g_ - q_);
         if (std::fabs(N) > 2.6 && r_ == 0.0) r_ = (std::sin(q_) > 0.0) ? -1.0 : 1.0;
@@ -1842,8 +1854,8 @@ private:
             double d = std::hypot(x, gA); if (d < 1e-9) d = 1.0;
             double TA = std::min(1.0, limit * dt / d);
             t_.x += x * TA; t_.z += gA * TA;
-        } else if (m > oA_) {
-            double x = m - oA_, gA;
+        } else if (gap > 0.0) {
+            double x = gap, gA;
             if (w_.active) {
                 if (isClassicFollow()) {
                     w_.max = std::max(w_.max, x / 0.35);
@@ -1895,15 +1907,25 @@ private:
             S = target.x - t_.x; U = target.z - t_.z;
             m = std::hypot(S, U); if (m < 1e-6) m = 1e-6;
             double x = std::sin(q_), gA = std::cos(q_);
-            double TA = (m < 0.45 * oA_) ? 1.0 : ss(-0.1, 0.7, (S * x + U * gA) / m);
+            const double adjust = steeringScale(m);
+            double TA = (m * adjust < 0.45 * kBaseDistance) ? 1.0 : ss(-0.1, 0.7, (S * x + U * gA) / m);
             double NA = S - oA_ * x, Cq = U - oA_ * gA;
             double K = std::hypot(NA, Cq);
-            double denom = std::hypot(NA, Cq * FQ); if (denom < 1e-9) denom = 1.0;
-            double sA = 200.0 * (K / denom) * TA * (1.0 - 0.92 * ss(260.0, 700.0, D)) * (m < oA_ + 0.5 ? 1.0 : 0.4) * (P_ ? 0.15 : 1.0);
+            // Evaluate both the spring and its projected speed cap at the
+            // original radius. Apply that speed toward the real target.
+            const double ex = S * adjust - kBaseDistance * x;
+            const double ez = U * adjust - kBaseDistance * gA;
+            const double correction = oA_ == kBaseDistance ? K : std::hypot(ex, ez);
+            double denom = std::hypot(ex, ez * FQ); if (denom < 1e-9) denom = 1.0;
+            double sA = 200.0 * (correction / denom) * TA * (1.0 - 0.92 * ss(260.0, 700.0, D)) * (m < oA_ + 0.5 ? 1.0 : 0.4) * (P_ ? 0.15 : 1.0);
             double dA = ss(4.0, 13.0, L_) * (1.0 - ss(95.0, 125.0, D));
             double proj = vel.x * x + vel.z * gA;
-            double KA = (1.0 - 0.85 * dA * ss(4.0, 25.0, -proj)) * std::min(K * (1.0 - std::exp(-dt / 0.06)), sA * dt);
-            if (K > 1e-6) { t_.x += NA / K * KA; t_.z += Cq / K * KA; }
+            double KA = (1.0 - 0.85 * dA * ss(4.0, 25.0, -proj)) * std::min(correction * (1.0 - std::exp(-dt / 0.06)), sA * dt);
+            if (K > 1e-6) {
+                KA = std::min(K, KA);
+                t_.x += NA / K * KA;
+                t_.z += Cq / K * KA;
+            }
             if (proj < -4.0) {
                 L_ = std::min(60.0, L_ - proj * dt * std::hypot(x, gA * FQ));
                 double Dq = vel.x * gA - vel.z * x;
@@ -2229,6 +2251,7 @@ private:
     double q_ = HA, V_ = 0.0, r_ = 0.0, g_ = HA;
     struct { bool active = false; double v = 0, max = 0, accelCap = 1e30; } w_;
     int followSpeed_ = kFollowSpeedDefault;
+    double insideScale_ = 1.0;
     double chaseV_ = 720.0;
     double brakeSpeed_ = 0.0;
     double L_ = 0.0, EA_ = 0.0;
