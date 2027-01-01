@@ -26,6 +26,9 @@ public:
     static constexpr double SE = 0.3746065934159120; // sin(22 deg)
     static constexpr double CE = 0.9271838545667874; // cos(22 deg)
 
+    static constexpr double headHalfWidth() { return HEAD_SCALE * SKULL[0]; }
+    static constexpr double headPull() { return HEAD_PULL; }
+
     struct DrawOpts {
         double x = 0;
         double y = 0;
