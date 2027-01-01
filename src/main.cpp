@@ -16,6 +16,7 @@
 #include "cat_clips.h"
 #include "cat_rig.h"
 #include "cat_controller.h"
+#include "follow_prefs.h"
 #include "yarn.h"
 #include "laser.h"
 #include "cursor_shape.h"
@@ -1204,29 +1205,7 @@ struct App {
         if (f >> pp && (pp == 0 || pp == 1)) {
             showPawPads = (pp != 0);
         }
-        long long hkRaw = 0;
-        if (f >> hkRaw) {
-            bool validHotkey = cat::parseStoredHotkey(hkRaw, pauseHotkeyEnabled, pauseHotkey, false);
-            // Earlier builds stored distance and optional avoidance on lines 15–16.
-            // A single ambiguous value (e.g. 120) must preserve the upstream F-key.
-            int distancePct = 100, avoid = 1;
-            const bool hasDistance = static_cast<bool>(f >> distancePct);
-            const bool hasAvoid = hasDistance && static_cast<bool>(f >> avoid);
-            const bool legacyPair = hasDistance && !hasAvoid && (distancePct == 0 || distancePct == 1);
-            if ((legacyPair || (!hasDistance && !validHotkey)) && hkRaw >= cat::kDistanceMin &&
-                hkRaw <= cat::kDistanceMax && hkRaw % cat::kDistanceStep == 0) {
-                pauseHotkeyEnabled = false;
-                pauseHotkey = cat::kDefaultPauseHotkey;
-                followDistance = static_cast<int>(hkRaw);
-                if (legacyPair) avoidCursor = distancePct != 0;
-            } else {
-                if (hasDistance) followDistance = cat::normalizeDistance(distancePct);
-                if (hasAvoid && (avoid == 0 || avoid == 1)) avoidCursor = avoid != 0;
-            }
-        } else {
-            pauseHotkeyEnabled = false;
-            pauseHotkey = cat::kDefaultPauseHotkey;
-        }
+        cat::readFollowPrefs(f, false, pauseHotkeyEnabled, pauseHotkey, followDistance, avoidCursor);
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
