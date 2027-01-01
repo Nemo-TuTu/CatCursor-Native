@@ -17,6 +17,14 @@ enum class PawSide {
     Both = 2
 };
 
+enum class FollowSetting { Speed, Distance };
+inline constexpr int kDistanceMin = 50, kDistanceMax = 300, kDistanceStep = 5;
+inline constexpr double kBaseDistance = CatClips::REACH_Z + 1.8;
+
+inline int normalizeDistance(int pct) {
+    return pct >= kDistanceMin && pct <= kDistanceMax && pct % kDistanceStep == 0 ? pct : 100;
+}
+
 // Follow speed encoding (100% backward-compatible with legacy 0/1/2 settings):
 // - 50..300: continuous speed multiplier percentage (50 = 0.5x, 100 = 1.0x default, 200 = 2.0x, 300 = 3.0x)
 // - kFollowSpeedClassic (2): classic v1.0.0 instant-leash follow mode
@@ -24,6 +32,14 @@ inline constexpr int kFollowSpeedMinPct  = 50;
 inline constexpr int kFollowSpeedDefault = 100;
 inline constexpr int kFollowSpeedMaxPct  = 300;
 inline constexpr int kFollowSpeedClassic = 2;
+
+inline int snapFollowSlider(FollowSetting setting, double value) {
+    bool distance = setting == FollowSetting::Distance;
+    int step = distance ? kDistanceStep : 10;
+    return std::clamp(static_cast<int>(std::lround(value / step)) * step,
+                      distance ? kDistanceMin : kFollowSpeedMinPct,
+                      distance ? kDistanceMax : kFollowSpeedMaxPct);
+}
 
 inline int normalizeFollowSpeed(int raw) {
     if (raw == 0) return kFollowSpeedDefault; // legacy Standard
@@ -69,9 +85,11 @@ public:
         const char* state = "idle";
     };
 
-    CatController(double initX = 0, double initY = 0, double initScale = 1.0, bool reducedMotion = false)
+    CatController(double initX = 0, double initY = 0, double initScale = 1.0, bool reducedMotion = false,
+                  int distancePct = 100)
         : GA_(initScale), kA_(reducedMotion) {
         initFacts();
+        setFollowDistance(distancePct);
         RA_.x = initX;
         RA_.y = initY;
         Sq_ = {initX, initY};
@@ -203,6 +221,15 @@ public:
         bA_.d += clamp(S, -600.0, 600.0);
         bA_.dir = (S >= 0.0) ? 1.0 : -1.0;
         bA_.until = std::max(bA_.until, std::min(nowMs, lV_ + 100.0) + TUNE_ROLL_QUIET * 1000.0);
+    }
+
+    void setFollowDistance(int pct) {
+        double distance = kBaseDistance * (normalizeDistance(pct) / 100.0);
+        if (distance == oA_) return;
+        // Movement and parking share this radius. Paw IK keeps its original reach.
+        oA_ = distance;
+        XA_ = 0.0;
+        if (isRestClip(pA_.name)) wakeUp(true);
     }
 
     void setFollowSpeed(int speedVal) {
@@ -1533,7 +1560,6 @@ private:
         buildGait(ClipId::Walk, gaitWalk_);
         buildGait(ClipId::Run, gaitRun_);
 
-        oA_ = CatClips::REACH_Z + 1.8;
         hitAt_ = CatClips::PAW_HIT;
         double sp0 = clips.eval(ClipId::Loading, 0.0).spinner.phase;
         double sp1 = clips.eval(ClipId::Loading, 0.02).spinner.phase;
@@ -2020,11 +2046,11 @@ private:
             bool isPaw = ((pawMask >> idx) & 1) != 0;
             if (mA_.active && !j_.active && isPaw) {
                 double Dq = std::cos(q_), bq = std::sin(q_), QV = mA_.g;
-                double hV = C_.x - (t_.x + oA_ * bq), Yq = C_.z - (t_.z + oA_ * Dq);
+                double hV = C_.x - (t_.x + kBaseDistance * bq), Yq = C_.z - (t_.z + kBaseDistance * Dq);
                 double CA = std::hypot(hV, Yq);
                 if (CA > 26.0) { hV *= 26.0 / CA; Yq *= 26.0 / CA; }
-                mA_.x = t_.x + oA_ * bq + hV;
-                mA_.z = t_.z + oA_ * Dq + Yq;
+                mA_.x = t_.x + kBaseDistance * bq + hV;
+                mA_.z = t_.z + kBaseDistance * Dq + Yq;
                 K += hV * QV; sA += Yq * QV;
                 pose.chest.x += (hV * Dq - Yq * bq) * 0.15 * QV;
                 pose.chest.z += (hV * bq + Yq * Dq) * 0.15 * QV;
@@ -2058,7 +2084,7 @@ private:
     }
 
     // Facts computed at construction
-    double sitAt_ = 0.0, riseAt_ = 0.35, oA_ = 41.8, hitAt_ = 0.4, spinRate_ = 1.0, spin0_ = 0.0;
+    double sitAt_ = 0.0, riseAt_ = 0.35, oA_ = kBaseDistance, hitAt_ = 0.4, spinRate_ = 1.0, spin0_ = 0.0;
     GaitFact gaitWalk_, gaitRun_;
     int blendMap_[CatPose::BLEND_FIELDS]{};
     bool blendIsAngle_[CatPose::BLEND_FIELDS]{};
