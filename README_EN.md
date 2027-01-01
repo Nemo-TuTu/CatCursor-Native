@@ -43,6 +43,7 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
    - **Cursor Style (submenu)**: `Catnip Wand` (elastic green wand, default) / `Red Laser Dot` / `Black Dot` (minimal sticker dot) / `Native Cursor` (keeps system cursor; automatically shows matching sticker resize arrows on window borders).
    - **Behavior & Follow (grouped submenu)**:
      - **Follow Speed**: Continuous **`0.5×–3.0×`** live slider + `Reset to 1.0×` and `Classic` (tight instant-leash tracking; may jump on sharp flicks). Applies immediately without changing OS pointer speed or frame rate cap.
+     - **Follow Distance & Avoid Cursor at Rest**: Continuous **`0.50×–3.00×`** live slider (step `0.05×`, default `1.00×`, also works with Classic) + `Reset to 1.00×` and **Avoid Cursor at Rest** (default on: gently curves aside before stopping if the approaching cat would cover a stationary cursor, without altering active tracking).
      - **Drag Yarn Ball**: `Hide on File Drag` (default — hides the yarn ball during Explorer/Finder/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always Show` / `Off (Push Pose Only)` (no yarn ball on any drag, `Stretch` push animation only).
    - **Settings (grouped submenu)**:
      - **Frame Rate Cap**: `Auto (Adaptive)` (up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
