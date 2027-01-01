@@ -195,8 +195,10 @@ struct MacApp {
     int sizeVal = 78;
     int opacityPct = 100; // Global opacity ceiling: continuous 20..100%
     bool opacityDirty = false;
-    bool followSpeedDirty = false;
+    bool followDirty = false;
     int fpsCap = 0; // 0=Auto (up to 120Hz ProMotion + CPU headroom), 60, 30
+    int followDistance = 100;
+    bool avoidCursor = true;
     int followSpeed = cat::kFollowSpeedDefault; // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
     std::atomic<bool> updateCheckRunning{false};
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
@@ -366,7 +368,23 @@ struct MacApp {
         int pp = 1; if (f >> pp && (pp == 0 || pp == 1)) showPawPads = (pp != 0);
         long long hkRaw = 0;
         if (f >> hkRaw) {
-            cat::parseStoredHotkey(hkRaw, pauseHotkeyEnabled, pauseHotkey, true);
+            bool validHotkey = cat::parseStoredHotkey(hkRaw, pauseHotkeyEnabled, pauseHotkey, true);
+            // Earlier builds stored distance and optional avoidance on lines 15–16.
+            // A single ambiguous value (e.g. 120) must preserve the upstream F-key.
+            int distancePct = 100, avoid = 1;
+            const bool hasDistance = static_cast<bool>(f >> distancePct);
+            const bool hasAvoid = hasDistance && static_cast<bool>(f >> avoid);
+            const bool legacyPair = hasDistance && !hasAvoid && (distancePct == 0 || distancePct == 1);
+            if ((legacyPair || (!hasDistance && !validHotkey)) && hkRaw >= cat::kDistanceMin &&
+                hkRaw <= cat::kDistanceMax && hkRaw % cat::kDistanceStep == 0) {
+                pauseHotkeyEnabled = false;
+                pauseHotkey = cat::kDefaultPauseHotkey;
+                followDistance = static_cast<int>(hkRaw);
+                if (legacyPair) avoidCursor = distancePct != 0;
+            } else {
+                if (hasDistance) followDistance = cat::normalizeDistance(distancePct);
+                if (hasAvoid && (avoid == 0 || avoid == 1)) avoidCursor = avoid != 0;
+            }
         } else {
             pauseHotkeyEnabled = false;
             pauseHotkey = cat::kDefaultPauseHotkey;
@@ -389,7 +407,9 @@ struct MacApp {
             std::to_string(static_cast<int>(followSpeed)) + "\n" +
             (showPawprints ? "1\n" : "0\n") +
             (showPawPads ? "1\n" : "0\n") +
-            std::to_string(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, true)) + "\n";
+            std::to_string(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, true)) + "\n" +
+            std::to_string(followDistance) + "\n" +
+            (avoidCursor ? "1\n" : "0\n");
 
         // Atomic write via sibling .tmp + fsync + rename so power loss / read-only dir never truncates prefs.
         std::string tmpPath = path + ".tmp";
@@ -459,6 +479,11 @@ struct MacApp {
             }
             if ([ud objectForKey:@"CatCursor.ShowPawprints"])
                 showPawprints = [ud boolForKey:@"CatCursor.ShowPawprints"];
+            NSInteger distancePct = [ud integerForKey:@"CatCursor.FollowDistance"];
+            if (distancePct >= cat::kDistanceMin && distancePct <= cat::kDistanceMax)
+                followDistance = cat::normalizeDistance(static_cast<int>(distancePct));
+            if ([ud objectForKey:@"CatCursor.AvoidCursor"])
+                avoidCursor = [ud boolForKey:@"CatCursor.AvoidCursor"];
             if ([ud objectForKey:@"CatCursor.ShowPawPads"])
                 showPawPads = [ud boolForKey:@"CatCursor.ShowPawPads"];
             if ([ud objectForKey:@"CatCursor.PauseHotkey"]) {
@@ -490,6 +515,8 @@ struct MacApp {
             [ud setInteger:opacityPct forKey:@"CatCursor.OpacityPct"];
             [ud setInteger:static_cast<NSInteger>(followSpeed) forKey:@"CatCursor.FollowSpeed"];
             [ud setBool:showPawprints forKey:@"CatCursor.ShowPawprints"];
+            [ud setInteger:followDistance forKey:@"CatCursor.FollowDistance"];
+            [ud setBool:avoidCursor forKey:@"CatCursor.AvoidCursor"];
             [ud setBool:showPawPads forKey:@"CatCursor.ShowPawPads"];
             [ud setInteger:static_cast<NSInteger>(cat::packStoredHotkey(pauseHotkeyEnabled, pauseHotkey, true))
                     forKey:@"CatCursor.PauseHotkey"];
@@ -796,7 +823,8 @@ struct MacApp {
 
     void ensureController(double dipX, double dipY, double now) {
         if (!ctrl) {
-            ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
+            ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false, followDistance);
+            ctrl->setAvoidCursor(avoidCursor);
             ctrl->setBounds(viewW, viewH);
             ctrl->setFollowSpeed(followSpeed);
             ctrl->setFunAnimations(funAnimations);
@@ -1546,6 +1574,8 @@ struct MacApp {
         st.opacityPct = opacityPct;
         st.cursorStyle = static_cast<int>(cursorStyle);
         st.yarnMode = static_cast<int>(yarnMode);
+        st.followDistance = followDistance;
+        st.avoidCursor = avoidCursor;
         st.followSpeed = static_cast<int>(followSpeed);
         st.fpsCap = fpsCap;
         st.langMode = static_cast<int>(langMode);
@@ -1585,10 +1615,20 @@ struct MacApp {
                 savePrefs();
                 redrawNow = true;
                 break;
+            case catmac::CMD_AVOID_CURSOR:
+                avoidCursor = !avoidCursor;
+                if (ctrl) ctrl->setAvoidCursor(avoidCursor);
+                savePrefs();
+                break;
+            case catmac::CMD_DISTANCE_RESET:
+                followDistance = 100;
+                if (ctrl) ctrl->setFollowDistance(followDistance);
+                savePrefs();
+                break;
             case catmac::CMD_FOLLOW_RESET:
             case catmac::CMD_FOLLOW_CLASSIC:
                 followSpeed = (cmdId == catmac::CMD_FOLLOW_CLASSIC) ? cat::kFollowSpeedClassic : cat::kFollowSpeedDefault;
-                followSpeedDirty = false;
+                followDirty = false;
                 if (ctrl) ctrl->setFollowSpeed(followSpeed);
                 savePrefs();
                 break;
@@ -2569,6 +2609,8 @@ int runSelfTest() {
         tmpApp.langMode = LangMode::En;
         tmpApp.opacityPct = 70;
         tmpApp.followSpeed = 180;
+        tmpApp.followDistance = 155;
+        tmpApp.avoidCursor = false;
         tmpApp.showPawprints = true;
         tmpApp.showPawPads = false;
         std::string tmpPref = "/tmp/catcursor_mac_selftest_prefs.txt";
@@ -2585,6 +2627,7 @@ int runSelfTest() {
               loaded.langMode == LangMode::En &&
               loaded.opacityPct == 70 &&
               loaded.followSpeed == 180 &&
+              loaded.followDistance == 155 && !loaded.avoidCursor &&
               loaded.showPawprints == true &&
               loaded.showPawPads == false,
               "Preferences reload round-trip");
@@ -3078,14 +3121,19 @@ int main(int argc, const char* argv[]) {
                     app.armNextTimer(now);
                 }
             },
-            [&app](int spd, bool saveNow) {
-                app.followSpeed = cat::normalizeFollowSpeed(spd);
-                if (app.ctrl) app.ctrl->setFollowSpeed(app.followSpeed);
+            [&app](cat::FollowSetting setting, int pct, bool saveNow) {
+                if (setting == cat::FollowSetting::Distance) {
+                    app.followDistance = cat::normalizeDistance(pct);
+                    if (app.ctrl) app.ctrl->setFollowDistance(app.followDistance);
+                } else {
+                    app.followSpeed = cat::normalizeFollowSpeed(pct);
+                    if (app.ctrl) app.ctrl->setFollowSpeed(app.followSpeed);
+                }
                 if (saveNow) {
-                    app.followSpeedDirty = false;
+                    app.followDirty = false;
                     app.savePrefs();
                 } else {
-                    app.followSpeedDirty = true;
+                    app.followDirty = true;
                 }
             },
             [&app](bool open) {
@@ -3102,7 +3150,7 @@ int main(int argc, const char* argv[]) {
                 } else if (!open) {
                     bool needSave = false;
                     if (app.opacityDirty) { app.opacityDirty = false; needSave = true; }
-                    if (app.followSpeedDirty) { app.followSpeedDirty = false; needSave = true; }
+                    if (app.followDirty) { app.followDirty = false; needSave = true; }
                     if (needSave) app.savePrefs();
                     if (!app.suspended) {
                         double now = catmac::nowMs();
