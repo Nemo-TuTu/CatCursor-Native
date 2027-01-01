@@ -510,6 +510,7 @@ bool isWindowFullscreen(HWND fg) {
     if (cn > 0) {
         if (wcscmp(cls, L"Progman") == 0 ||
             wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"TXMiniSkin") == 0 ||
             wcscmp(cls, L"Shell_TrayWnd") == 0 ||
             wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
             wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
