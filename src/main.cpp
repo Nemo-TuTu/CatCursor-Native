@@ -3669,7 +3669,7 @@ int runSelfTest(HINSTANCE hInst) {
     }
 
     // Verify continuous FollowSpeed (0.5x / 1.0x / 2.0x / 3.0x / Classic v1.0.0) across 30/60/120 Hz sweeps
-    bool followDistanceOk = true;
+    unsigned followFailures = 0;
     bool followSpeedOk = true;
     for (int hz : {30, 60, 120}) {
         // Measure the model origin in world units, undoing scale and vertical projection.
@@ -3691,17 +3691,17 @@ int runSelfTest(HINSTANCE hInst) {
                 }
                 return gap;
             };
-            if (std::abs(advance(1, 0) - 20.9) > 0.1) followDistanceOk = false;
+            if (std::abs(advance(1, 0) - 20.9) > 0.1) followFailures |= 1u << 0;
             double nearGap = advance(hz * 2, 180);
             tc.setAvoidCursor(false);
             tc.setFollowDistance(300);
             double farGap = advance(hz * 2, 180);
-            if (!(farGap > nearGap + 50)) followDistanceOk = false;
-            if (std::abs(advance(hz * 8, 0) - 125.4) > 1.0) followDistanceOk = false;
+            if (!(farGap > nearGap + 50)) followFailures |= 1u << 1;
+            if (std::abs(advance(hz * 8, 0) - 125.4) > 1.0) followFailures |= 1u << 2;
             tc.setFollowDistance(100);
-            if (std::abs(advance(hz * 2, 0) - 41.8) > 1.0) followDistanceOk = false;
+            if (std::abs(advance(hz * 2, 0) - 41.8) > 1.0) followFailures |= 1u << 3;
             tc.setFollowDistance(155);
-            if (std::abs(advance(hz * 2, 0) - 64.79) > 1.0) followDistanceOk = false;
+            if (std::abs(advance(hz * 2, 0) - 64.79) > 1.0) followFailures |= 1u << 4;
         }
         // Reverse vertically, then stop after an upward approach near the top edge.
         for (int pct : {50, 100, 200, 300}) {
@@ -3721,14 +3721,14 @@ int runSelfTest(HINSTANCE hInst) {
                 original->pointerMove(600, pointerY, now);
                 auto baseline = original->update(1.0 / hz, now);
                 if (i <= 4 * hz && (frame.x != baseline.x || frame.y != baseline.y ||
-                                    frame.pose.root.yaw != baseline.pose.root.yaw)) followDistanceOk = false;
+                                    frame.pose.root.yaw != baseline.pose.root.yaw)) followFailures |= 1u << 5;
                 // Different turn start times change the final integration step slightly.
                 if (i == 10 * hz && (std::hypot(frame.x - baseline.x, frame.y - baseline.y) > 0.5 ||
-                    std::abs(frame.pose.root.yaw - baseline.pose.root.yaw) > 0.01)) followDistanceOk = false;
+                    std::abs(frame.pose.root.yaw - baseline.pose.root.yaw) > 0.01)) followFailures |= 1u << 6;
                 if (i == 4 * hz + hz / 4 && std::abs(frame.x - 600) <= std::abs(baseline.x - 600))
-                    followDistanceOk = false;
+                    followFailures |= 1u << 7;
                 if (i > 4 * hz && std::hypot(frame.x - 600 - x, frame.y - pointerY - y * cat::CatController::DV) > 700.0 / hz + 0.01)
-                    followDistanceOk = false;
+                    followFailures |= 1u << 8;
                 x = frame.x - 600;
                 y = (frame.y - pointerY) / cat::CatController::DV;
             }
@@ -3736,10 +3736,10 @@ int runSelfTest(HINSTANCE hInst) {
             tc.pointerMove(610, 20, restart);
             auto resumed = tc.update(1.0 / hz, restart);
             if (std::hypot(resumed.x - 600 - x, resumed.y - 20 - y * cat::CatController::DV) > 24)
-                followDistanceOk = false;
+                followFailures |= 1u << 9;
             double radius = cat::kBaseDistance * pct / 100.0;
             if (std::abs(std::hypot(x, y) - radius) > 1)
-                followDistanceOk = false;
+                followFailures |= 1u << 10;
         }
         // Render vertical and diagonal stops at 2x. A close approach can start
         // inside the silhouette, but the brake must never push the cat back.
@@ -3759,7 +3759,7 @@ int runSelfTest(HINSTANCE hInst) {
                     auto frame = tc.update(1.0 / hz, now);
                     if (i < 0) continue;
                     if (i == 0) stopGap = frame.y - 280;
-                    if (frame.y - 280 > stopGap + 0.5) followDistanceOk = false;
+                    if (frame.y - 280 > stopGap + 0.5) followFailures |= 1u << 11;
                     surface.clear();
                     cat::CatRig::DrawOpts opts;
                     opts.x = 120 + frame.x - 1200;
@@ -3770,8 +3770,8 @@ int runSelfTest(HINSTANCE hInst) {
                     bool body = (surface.pixels()[129 * 240 + 124] >> 24) != 0;
                     // At close range the original turn can briefly sweep over the arrow.
                     int grace = slope != 0 ? hz : hz / 2;
-                    if ((stopGap >= 80 || i >= grace) && (tip || (slope != 0 && body)))
-                        followDistanceOk = false;
+                    if ((stopGap >= 80 || i >= grace) && (tip || body))
+                        followFailures |= 1u << 12;
                 }
             }
         }
@@ -3788,25 +3788,36 @@ int runSelfTest(HINSTANCE hInst) {
                 if (interrupt && i == hz / 2) tc.pointerMove(2410, 2400, now);
                 const auto& f = tc.update(1.0 / hz, now);
                 double step = std::hypot(f.x - x, f.y - y);
-                if (i > 0 && (step - prev) * hz > 240.0) followDistanceOk = false;
+                if (i > 0 && (step - prev) * hz > 240.0) followFailures |= 1u << 13;
                 x = f.x; y = f.y; prev = step;
             }
         }
-        // A fast diagonal flick can trigger a stationary wind-up before the dash.
-        for (int follow : {200, 300}) {
-            double delta = 1200.0 / std::sqrt(2.0);
-            cat::CatController tc(2400 - delta, 2400 + delta, 0.78, false, 200);
-            tc.setBounds(4800, 4800);
-            tc.setFollowSpeed(follow);
-            tc.setFunAnimations(true);
-            double x = 0, y = 0, prev = 0;
-            for (int i = -hz; i <= 2 * hz; ++i) {
-                double now = 2000.0 + 1000.0 * i / hz;
-                if (i <= 0) tc.pointerMove(2400 + delta * i / hz, 2400 - delta * i / hz, now);
-                const auto& f = tc.update(1.0 / hz, now);
-                double step = std::hypot(f.x - x, f.y - y);
-                if (i > 0 && (step - prev) * hz > 240.0) followSpeedOk = false;
-                x = f.x; y = f.y; prev = step;
+        // Missing one input sample at 60/120 Hz must not interrupt tracking.
+        // A distant flick may also launch a pounce: compare the original
+        // acceleration directly while still far from the arrow.
+        for (bool flick : {false, true}) {
+            auto reference = std::make_unique<cat::CatController>(1200, 1800, 0.78, false, 200);
+            reference->setAvoidCursor(false);
+            cat::CatController tc(1200, 1800, 0.78, false, 200);
+            for (auto* ctrl : {&tc, reference.get()}) {
+                ctrl->setBounds(3000, 3000);
+                ctrl->setFunAnimations(flick);
+                ctrl->setFollowSpeed(flick ? 300 : 100);
+            }
+            for (int i = 0; i <= 2 * hz; ++i) {
+                const double now = 1000.0 + 1000.0 * i / hz;
+                // Reverse through the cat without actually stopping.
+                const double movingY = i <= hz ? 1800.0 - 300.0 * i / hz : 1500.0 + 900.0 * (i - hz) / hz;
+                const double y = flick ? (i < hz / 2 ? 1800.0 : 300.0) : movingY;
+                if (flick || hz == 30 || i % 2 == 0) {
+                    tc.pointerMove(1200, y, now);
+                    reference->pointerMove(1200, y, now);
+                }
+                const auto& a = tc.update(1.0 / hz, now);
+                const auto& b = reference->update(1.0 / hz, now);
+                if (flick && i >= hz / 2 && b.y - y < 300.0) break;
+                if (a.x != b.x || a.y != b.y || a.pose.root.yaw != b.pose.root.yaw)
+                    followFailures |= 1u << 14;
             }
         }
         auto sweepGap = [hz](int speedVal) {
@@ -4962,6 +4973,7 @@ int runSelfTest(HINSTANCE hInst) {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
+    const bool followDistanceOk = followFailures == 0;
     bool passed = app.drawn && visible >= 100 && clickThrough && sleepTier == 2 && fsTestOk &&
                   noTeleportOk && followDistanceOk && followSpeedOk && remapOk && yarnModeOk && yarnZOk && captureHideOk &&
                   prefsOk && pawprintsOk && dizzyOk && funAnimsOk && displayChangeOk && textFadeOk &&
@@ -4975,6 +4987,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " sleep_tier=" << sleepTier
         << " fs_detect=" << (fsTestOk ? "true" : "false")
         << " no_teleport=" << (noTeleportOk ? "true" : "false")
+        << " follow_fail_mask=" << followFailures
         << " follow_distance_ok=" << (followDistanceOk ? "true" : "false")
         << " follow_speed_ok=" << (followSpeedOk ? "true" : "false")
         << " max_step_dip=" << maxStepDip
